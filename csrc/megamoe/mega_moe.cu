@@ -806,8 +806,8 @@ static void fp8_mega_moe_launch(
     // low-token end where the extra 16 rows only add staging/register pressure.
     // Shape thresholds from the nmz-21 sweep:
     //   step5:      64 (T32 BM16 wins by ~0.7%)
-    //   V4.1 k6/k3: 96 (T32/T64 within noise; K3 below 32 was not swept,
-    //                   so keep it on BM16 rather than extrapolating)
+    //   V4.1 k6/k3: 96 in the original sweep. The 64-CU EP8 follow-up
+    //               also finds BM32 faster at T95 for the standard expert counts.
     // Use the ACTUAL per-rank launch token count, not the capacity hint:
     // the framework can allocate a large num_max_tokens_per_rank for prefill
     // while decode batches stay tiny.  CUDA graph capture/replay must use the
@@ -816,8 +816,15 @@ static void fp8_mega_moe_launch(
     // Default: BM16 below the per-shape BM32 threshold, BM32 until 127 tokens,
     // BM48 from 128 tokens.  BM48 uses 8 waves and 2 CTAs/CU (see params.h).
     const char* decode_bm_env = std::getenv("DG_MEGA_DECODE_BM");
-    const uint32_t decode_bm32_min_tokens =
-        (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ? 64u : 96u;
+    uint32_t decode_bm32_min_tokens = 96;
+    if (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) {
+        decode_bm32_min_tokens = 64;
+    } else if (num_sms == 64 && num_ranks == 8 && hidden == 5120 &&
+               intermediate_hidden == 2304 &&
+               ((num_topk == 6 && num_experts_per_rank == 48) ||
+                (num_topk == 3 && num_experts_per_rank == 16))) {
+        decode_bm32_min_tokens = 95;
+    }
     const uint32_t decode_bm48_min_tokens = 128u;
     const int decode_bm = [&]() -> int {
         if (decode_bm_env != nullptr) {
