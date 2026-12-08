@@ -356,6 +356,10 @@ void mega_moe_fp8_kernel_unified(
         (kNumMathWarpsL2 == 12) && (kNumTotalWarps >= 12) &&
         (kL2TailOverlap == 0 ? (L2_SHAPE_N % kL2WideN == 0)
                              : (kL2TailOverlap == 256));
+    constexpr bool kUseV41RowTail =
+        kUseL2W12X && kL1BlockN == 768 && kNumTotalWarps == 12 && !kIsInt8 &&
+        kNumSMs == 64 && kNumDispatchSMs == 4 && kNumRanks == 8 &&
+        kHidden == 5120 && kIntermediateHidden == 2304 && (kNumTopk == 6 || kNumTopk == 3);
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
     constexpr uint32_t kL2TailN =
         L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 (V4.1) or 0 (exact)
@@ -1685,21 +1689,46 @@ void mega_moe_fp8_kernel_unified(
                                         activation_clamp, fast_math);
                                 }
                             } else {
-                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                         BLOCK_M, kL1BlockN, BLOCK_K,
-                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                if constexpr (kUseV41RowTail) {
+                                auto compute = [&](auto rows_tag) {
+                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                             decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
+                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                              false, kRegOptTileKernel>(
-                                    matrixA, l1_weights, expert_b_base_l1,
-                                    matrixA_scale, matrixB_scale,
-                                    0, n_blk, valid_m,
-                                    scheduler.get_num_tokens(expert_idx),
-                                    math_warp_offset,
-                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                    m_idx, kL1Groups, kIntermediateHidden,
-                                    smem_math_amax, a_lds_ht,
-                                    &smem_bar_count, &smem_bar_sense,
-                                    activation_clamp, fast_math);
+                                        matrixA, l1_weights, expert_b_base_l1,
+                                        matrixA_scale, matrixB_scale,
+                                        0, n_blk, valid_m,
+                                        scheduler.get_num_tokens(expert_idx),
+                                        math_warp_offset,
+                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                        m_idx, kL1Groups, kIntermediateHidden,
+                                        smem_math_amax, a_lds_ht,
+                                        &smem_bar_count, &smem_bar_sense,
+                                        activation_clamp, fast_math);
+                                };
+                                    if (valid_m <= 32) compute(std::integral_constant<int, 32>{});
+                                    else if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
+                                    else if (valid_m <= 96) compute(std::integral_constant<int, 96>{});
+                                    else if (valid_m <= 112) compute(std::integral_constant<int, 112>{});
+                                    else compute(std::integral_constant<int, 128>{});
+                                } else {
+                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                             BLOCK_M, kL1BlockN, BLOCK_K,
+                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                                 false, kRegOptTileKernel>(
+                                        matrixA, l1_weights, expert_b_base_l1,
+                                        matrixA_scale, matrixB_scale,
+                                        0, n_blk, valid_m,
+                                        scheduler.get_num_tokens(expert_idx),
+                                        math_warp_offset,
+                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                        m_idx, kL1Groups, kIntermediateHidden,
+                                        smem_math_amax, a_lds_ht,
+                                        &smem_bar_count, &smem_bar_sense,
+                                        activation_clamp, fast_math);
+                                }
                             }
                         }
                     }
@@ -2125,7 +2154,35 @@ void mega_moe_fp8_kernel_unified(
                         const uint32_t dst_ptr_lds = kL2DirectScatter
                             ? static_cast<uint32_t>(reinterpret_cast<size_t>(smem_dst_row_ptr))
                             : 0u;
-                        if (l2_wide_tile || !kL2HasTail) {
+                        if constexpr (kUseV41RowTail) {
+                            auto compute_short_l2 = [&](auto row_tag, auto n_tag, auto waves_tag) {
+                                gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
+                                         kHTGroupSize, decltype(row_tag)::value, decltype(n_tag)::value,
+                                         BLOCK_K, decltype(waves_tag)::value, kIsInt8, true,
+                                         kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
+                                         kALdsCap, kUseInt8Combine,
+                                         kUseV41RowTail && decltype(n_tag)::value == 768>(
+                                    matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense, static_cast<int32_t>(n_col_base),
+                                    smem_dst_row_ptr, dst_ptr_lds);
+                            };
+                            auto dispatch_short_l2 = [&](auto n_tag, auto waves_tag) {
+                                if (valid_m <= 32) compute_short_l2(std::integral_constant<int, 32>{}, n_tag, waves_tag);
+                                else if (valid_m <= 64) compute_short_l2(std::integral_constant<int, 64>{}, n_tag, waves_tag);
+                                else if (valid_m <= 96) compute_short_l2(std::integral_constant<int, 96>{}, n_tag, waves_tag);
+                                else if (kUseV41RowTail && valid_m <= 112)
+                                    compute_short_l2(std::integral_constant<int, 112>{}, n_tag, waves_tag);
+                                else compute_short_l2(std::integral_constant<int, 128>{}, n_tag, waves_tag);
+                            };
+                            if (l2_wide_tile)
+                                dispatch_short_l2(std::integral_constant<int, 768>{},
+                                                  std::integral_constant<int, 12>{});
+                            else
+                                dispatch_short_l2(std::integral_constant<int, 512>{},
+                                                  std::integral_constant<int, 8>{});
+                        } else if (l2_wide_tile || !kL2HasTail) {
                             if (BLOCK_M == 128 && valid_m <= 64) {
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, 64, kL2WideN, BLOCK_K,
@@ -2217,12 +2274,14 @@ void mega_moe_fp8_kernel_unified(
                     }
                 } else {
                     // Same s_barrier mirror for the L2 GEMM stage barriers.
-                    const int l2_epi_subtiles =
-                        (kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16);
+                    const int l2_epi_subtiles = kUseV41RowTail
+                        ? (valid_m <= 32 ? 2 : valid_m <= 64 ? 4 : valid_m <= 96 ? 6 :
+                           valid_m <= 112 ? 7 : 8)
+                        : ((kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16));
                     const int l2_gemm_stage_bars =
                         (L2_SHAPE_K / BLOCK_K) +
                         (kL2DirectScatter
-                             ? (kUseInt8Combine ? l2_epi_subtiles : (2 * l2_epi_subtiles))
+                             ? (kUseInt8Combine ? ((l2_epi_subtiles + 1) & ~1) : (2 * l2_epi_subtiles))
                              : 0);
                     for (int i = 0; i < l2_gemm_stage_bars; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");

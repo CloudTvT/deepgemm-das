@@ -951,7 +951,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     constexpr int kALdsTileBytes = kMmacRows * BLOCK_K;
     constexpr int kALdsRowPairStride = 128;
 
-    static_assert(kMSubtiles >= 4, "expects at least 4 M-subtiles (BM>=64)");
+    static_assert(kMSubtiles >= 2, "the HT prefetch prologue needs two M-subtiles");
     static_assert(kNFragMax >= 1 && kNFragMax <= 4,
                   "BN256/512 expects at most 4 N-fragments per warp");
     static_assert(kK64Loops == 1, "BK64 expects 1 K64 loop");
@@ -1122,7 +1122,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // 4 buffer_loads interleave evenly across M-subtiles (m=0,2,4,6 for BM128,
     // m=0,1,2,3 for BM64), giving ~1.7x deeper B prefetch and 4x lower VMEM
     // issue burst.  16-warp reg-opt layouts (192-VGPR cap) keep 2 sets.
-    constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles == 8 || kMSubtiles == 4) && (kNFragMax <= 4);
+    constexpr bool kUse3BufB = !kRegOptTile && kMSubtiles >= 4 && kMSubtiles <= 8 && kNFragMax <= 4;
+    constexpr int kBPrefetchStep = kMSubtiles == 8 ? 2 : 1;
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
     BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
@@ -1310,10 +1311,9 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                                                   (M) + (kAPrefetch),          \
                                                   a_regs[((M) + kAPrefetch) % kASlots]); \
                 }                                                              \
-                if constexpr ((DO_LOAD_B) &&                                   \
-                              ((kMSubtiles == 8 && ((M) == 0 || (M) == 2 || (M) == 4 || (M) == 6)) || \
-                               (kMSubtiles == 4 && ((M) < 4)))) {              \
-                    LOAD_B_FRAG_HT((kMSubtiles == 8) ? ((M) / 2) : (M), B_NXT);\
+                if constexpr ((DO_LOAD_B) && (M) % kBPrefetchStep == 0 &&      \
+                              (M) / kBPrefetchStep < 4) {                     \
+                    LOAD_B_FRAG_HT((M) / kBPrefetchStep, B_NXT);              \
                 }                                                              \
             }                                                                  \
         } while (0)
@@ -1549,16 +1549,44 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
                 const float row_scale = row_scale_cache[m_loc];
                 float g4[kMmacVgprs], u4[kMmacVgprs];
-                #pragma unroll
-                for (int i = 0; i < kMmacVgprs; ++i) {
-                    const float v0 = MmaT::to_float(acc[m_loop][2 * p][i]) * row_scale * c0[i];
-                    const float v1 = MmaT::to_float(acc[m_loop][2 * p + 1][i]) * row_scale * c1[i];
-                    const float send_v = (lane_group < 2) ? v1 : v0;
-                    const float recv_v = __shfl_xor(send_v, 32);
-                    const float g = (lane_group < 2) ? v0 : recv_v;
-                    const float u = (lane_group < 2) ? recv_v : v1;
-                    g4[i] = fminf(g, activation_clamp);
-                    u4[i] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
+                if constexpr (!kIsInt8 && BLOCK_N == 768 && NUM_WARPS == 12 &&
+                              N == 4608 && K == 5120) {
+                    using FloatPair = vec<float, 2>;
+                    const FloatPair row_pair{row_scale, row_scale};
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; i += 2) {
+                        FloatPair v0{acc[m_loop][2 * p][i], acc[m_loop][2 * p][i + 1]};
+                        FloatPair v1{acc[m_loop][2 * p + 1][i], acc[m_loop][2 * p + 1][i + 1]};
+                        const FloatPair c0_pair{c0[i], c0[i + 1]};
+                        const FloatPair c1_pair{c1[i], c1[i + 1]};
+                        asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                            "v_pk_mul_f32 %1, %1, %2\n\t"
+                            "v_pk_mul_f32 %0, %0, %3\n\t"
+                            "v_pk_mul_f32 %1, %1, %4"
+                            : "+&v"(v0), "+&v"(v1)
+                            : "v"(row_pair), "v"(c0_pair), "v"(c1_pair));
+                        #pragma unroll
+                        for (int lane_col = 0; lane_col < 2; ++lane_col) {
+                            const float send = lane_group < 2 ? v1[lane_col] : v0[lane_col];
+                            const float receive = __shfl_xor(send, 32);
+                            const float g = lane_group < 2 ? v0[lane_col] : receive;
+                            const float u = lane_group < 2 ? receive : v1[lane_col];
+                            g4[i + lane_col] = fminf(g, activation_clamp);
+                            u4[i + lane_col] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < kMmacVgprs; ++i) {
+                        const float v0 = MmaT::to_float(acc[m_loop][2 * p][i]) * row_scale * c0[i];
+                        const float v1 = MmaT::to_float(acc[m_loop][2 * p + 1][i]) * row_scale * c1[i];
+                        const float send_v = (lane_group < 2) ? v1 : v0;
+                        const float recv_v = __shfl_xor(send_v, 32);
+                        const float g = (lane_group < 2) ? v0 : recv_v;
+                        const float u = (lane_group < 2) ? recv_v : v1;
+                        g4[i] = fminf(g, activation_clamp);
+                        u4[i] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
+                    }
                 }
                 // Keep fast_math branch per-row (only 4 floats live across the
                 // diamond, preventing acc/silu_pk register spills) and block
@@ -2625,7 +2653,7 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
           bool kRegOptArg = false, bool kDirectScatter = false,
           int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K,
-          bool kInt8Combine = false>
+          bool kInt8Combine = false, bool kPackedScale = false>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2650,6 +2678,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr int kMmacRows = 16;
     constexpr int kMmacCols = 16;
     constexpr int kMmacVgprs = 4;
+    static_assert(!kPackedScale || !kIsInt8);
+    using FloatPair = vec<float, 2>;
     static_assert(BLOCK_M % kMmacRows == 0 && BLOCK_N % (NUM_WARPS * kMmacCols) == 0 &&
                   BLOCK_K % 64 == 0 && N % kMmacCols == 0,
                   "tile dims must divide evenly by the MMA fragment sizes");
@@ -2675,7 +2705,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                   "K/GROUP_SIZE/BLOCK_K must tile evenly");
     constexpr int K_IN_ITERS = GROUP_SIZE / BLOCK_K;   // 2 for GS=128,BK=64
 
-    static_assert(kMSubtiles >= 4, "expects at least 4 M-subtiles (BM>=64)");
+    static_assert(kMSubtiles >= 2, "the HT prefetch prologue needs two M-subtiles");
     static_assert(kNFragments >= 1 && kNFragments <= 4, "BN256/512 expects 1..4 N-fragments per warp");
     static_assert(kK64Loops == 1, "BK64 expects 1 K64 loop");
     static_assert(K_IN_ITERS % 2 == 0,
@@ -2789,7 +2819,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     // 4 buffer_loads interleave evenly across M-subtiles (m=0,2,4,6 for BM128,
     // m=0,1,2,3 for BM64), giving ~1.7x deeper B prefetch and 4x lower VMEM
     // issue burst.  16-warp reg-opt layouts (192-VGPR cap) keep 2 sets.
-    constexpr bool kUse3BufB = !kRegOptTile && (kMSubtiles == 8 || kMSubtiles == 4) && (kNFragments <= 4);
+    constexpr bool kUse3BufB = !kRegOptTile && kMSubtiles >= 4 && kMSubtiles <= 8 && kNFragments <= 4;
+    constexpr int kBPrefetchStep = kMSubtiles == 8 ? 2 : 1;
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
     BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
@@ -2857,9 +2888,21 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         do {                                                                 \
             _Pragma("unroll")                                                \
             for (int f = 0; f < kNFragments; ++f) {                          \
-                _Pragma("unroll")                                            \
-                for (int i = 0; i < kMmacVgprs; ++i) {                       \
-                    acc[m][f][i] = MmaT::rescale(acc[m][f][i], rg);          \
+                if constexpr (kPackedScale) {                                \
+                    const FloatPair ratio{rg, rg};                            \
+                    _Pragma("unroll")                                        \
+                    for (int i = 0; i < kMmacVgprs; i += 2) {                 \
+                        FloatPair values{acc[m][f][i], acc[m][f][i + 1]};     \
+                        asm volatile("v_pk_mul_f32 %0, %0, %1"                 \
+                                     : "+v"(values) : "v"(ratio));            \
+                        acc[m][f][i] = values[0];                             \
+                        acc[m][f][i + 1] = values[1];                         \
+                    }                                                        \
+                } else {                                                     \
+                    _Pragma("unroll")                                        \
+                    for (int i = 0; i < kMmacVgprs; ++i) {                    \
+                        acc[m][f][i] = MmaT::rescale(acc[m][f][i], rg);       \
+                    }                                                        \
                 }                                                            \
             }                                                                \
         } while (0)
@@ -3017,10 +3060,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                                                   (M) + (kAPrefetch),          \
                                                   a_regs[((M) + kAPrefetch) % kASlots]); \
                 }                                                              \
-                if constexpr ((DO_LOAD_B) &&                                   \
-                              ((kMSubtiles == 8 && ((M) == 0 || (M) == 2 || (M) == 4 || (M) == 6)) || \
-                               (kMSubtiles == 4 && ((M) < 4)))) {              \
-                    LOAD_B_FRAG_GW_HT((kMSubtiles == 8) ? ((M) / 2) : (M), B_NXT); \
+                if constexpr ((DO_LOAD_B) && (M) % kBPrefetchStep == 0 &&      \
+                              (M) / kBPrefetchStep < 4) {                     \
+                    LOAD_B_FRAG_GW_HT((M) / kBPrefetchStep, B_NXT);              \
                 }                                                              \
             }                                                                  \
         } while (0)
@@ -3237,14 +3279,13 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     if constexpr (kDirectScatter && kInt8Combine) {
         // Group-64 symmetric INT8 direct scatter (2 subtiles = 32 rows per band,
         // halving P2P byte traffic by 46.9% and epilogue barriers by 2x).
-        static_assert(kMSubtiles % 2 == 0 && kNFragments == 4,
-                      "INT8 combine requires even M subtiles and 64 cols/warp");
+        static_assert(kNFragments == 4, "INT8 combine requires 64 cols/warp");
         static_assert((BLOCK_N == 768 && NUM_WARPS == 12) ||
                           (BLOCK_N == 512 && NUM_WARPS == 8),
                       "INT8 combine expects BN768/12w or BN512/8w");
         static_assert(N % 64 == 0, "N must divide evenly by group size 64");
         constexpr int kBandRows = 2 * kMmacRows;  // 32 rows
-        constexpr int kNumBands = kMSubtiles / 2;
+        constexpr int kNumBands = (kMSubtiles + 1) / 2;
         constexpr int kBandStrideI8 = BLOCK_N + 16;  // 16B-aligned
         constexpr int kScaleStride = 20;             // >= 16 floats, 16B-aligned
         static_assert(kALdsCapacityBytes >=
@@ -3298,7 +3339,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             for (int sub = 0; sub < 2; ++sub) {
                 const int m_loop = b * 2 + sub;
                 const int lds_row = sub * kMmacRows + lane_row;
-                if (full_block_valid || (m_loop * kMmacRows + lane_row < valid_rows)) {
+                if (m_loop < kMSubtiles &&
+                    (full_block_valid || m_loop * kMmacRows + lane_row < valid_rows)) {
                     const float row_scale = SMEM_SCALE_ROW(m_loop)[0];
                     float amax = 0.0f;
                     #pragma unroll
@@ -3325,15 +3367,38 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     for (int f = 0; f < kNFragments; ++f) {
                         const int local_col = warp_id * 64 + f * kMmacCols +
                                               lane_group * kMmacVgprs;
-                        const int32_t q0 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][0]) * col_scale[f][0] * inv_u)));
-                        const int32_t q1 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][1]) * col_scale[f][1] * inv_u)));
-                        const int32_t q2 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][2]) * col_scale[f][2] * inv_u)));
-                        const int32_t q3 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][3]) * col_scale[f][3] * inv_u)));
-                        const uint32_t pk =
-                            (static_cast<uint32_t>(q0) & 0xffu) |
-                            ((static_cast<uint32_t>(q1) & 0xffu) << 8) |
-                            ((static_cast<uint32_t>(q2) & 0xffu) << 16) |
-                            ((static_cast<uint32_t>(q3) & 0xffu) << 24);
+                        uint32_t pk;
+                        if constexpr (!kIsInt8 && N == 5120 && K == 2304 && BLOCK_M == 128) {
+                            // Shift into the FP32 binade with ULP=1. RNE then
+                            // puts the signed INT8 bits in the mantissa low byte.
+                            const auto quant = [&](int i) {
+                                const float q = acc[m_loop][f][i] * col_scale[f][i] * inv_u;
+                                return fminf(fmaxf(q, -127.0f), 127.0f);
+                            };
+                            const auto rounded_byte = [&](int i) {
+                                float q = quant(i);
+                                asm volatile("v_add_f32 %0, %0, %1"
+                                             : "+v"(q) : "v"(0x1.8p23f));
+                                return __builtin_bit_cast(uint32_t, q);
+                            };
+                            const uint32_t q0 = rounded_byte(0);
+                            const uint32_t q1 = rounded_byte(1);
+                            const uint32_t q2 = rounded_byte(2);
+                            const uint32_t q3 = rounded_byte(3);
+                            const uint32_t q01 = __builtin_amdgcn_perm(q1, q0, 0x00000400u);
+                            const uint32_t q23 = __builtin_amdgcn_perm(q3, q2, 0x00000400u);
+                            pk = __builtin_amdgcn_perm(q23, q01, 0x05040100u);
+                        } else {
+                            const int32_t q0 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][0]) * col_scale[f][0] * inv_u)));
+                            const int32_t q1 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][1]) * col_scale[f][1] * inv_u)));
+                            const int32_t q2 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][2]) * col_scale[f][2] * inv_u)));
+                            const int32_t q3 = min(127, max(-127, __float2int_rn(MmaT::to_float(acc[m_loop][f][3]) * col_scale[f][3] * inv_u)));
+                            pk =
+                                (static_cast<uint32_t>(q0) & 0xffu) |
+                                ((static_cast<uint32_t>(q1) & 0xffu) << 8) |
+                                ((static_cast<uint32_t>(q2) & 0xffu) << 16) |
+                                ((static_cast<uint32_t>(q3) & 0xffu) << 24);
+                        }
                         *reinterpret_cast<uint32_t*>(
                             band_lds + lds_row * kBandStrideI8 + local_col) = pk;
                     }
@@ -3342,7 +3407,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
 
             epi_barrier();
 
-            if (full_block_valid) {
+            if (full_block_valid && (b + 1) * 2 <= kMSubtiles) {
                 vec4i p[kScatterPasses];
                 uint8_t* dst_p[kScatterPasses];
                 #pragma unroll
