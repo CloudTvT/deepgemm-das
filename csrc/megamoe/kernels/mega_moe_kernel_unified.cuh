@@ -360,6 +360,8 @@ void mega_moe_fp8_kernel_unified(
         kUseL2W12X && kL1BlockN == 768 && kNumTotalWarps == 12 && !kIsInt8 &&
         kNumSMs == 64 && kNumDispatchSMs == 4 && kNumRanks == 8 &&
         kHidden == 5120 && kIntermediateHidden == 2304 && (kNumTopk == 6 || kNumTopk == 3);
+    constexpr bool kUseV41A128 = kUseV41RowTail && BLOCK_M == 128 &&
+        kNumTopk == 6 && kNumExpertsPerRank == 52;
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
     constexpr uint32_t kL2TailN =
         L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 (V4.1) or 0 (exact)
@@ -552,7 +554,9 @@ void mega_moe_fp8_kernel_unified(
         : (BLOCK_M >= 256) ? 2u
         : (((BLOCK_M == 128 || BLOCK_M == 64) && kNumTotalWarps <= 12)
                ? 4u : 3u);
-    __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kAStagesHT * BLOCK_M * BLOCK_K];
+    // Three LDS slots hold the current K128 pair and two prefetched pairs.
+    constexpr uint32_t kALdsBytes = (kUseV41A128 ? 6u : kAStagesHT) * BLOCK_M * BLOCK_K;
+    __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kALdsBytes];
     constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
     constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
     constexpr bool kL2DirectScatter =
@@ -1690,23 +1694,24 @@ void mega_moe_fp8_kernel_unified(
                                 }
                             } else {
                                 if constexpr (kUseV41RowTail) {
-                                auto compute = [&](auto rows_tag) {
-                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                             decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
-                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                             false, kRegOptTileKernel>(
-                                        matrixA, l1_weights, expert_b_base_l1,
-                                        matrixA_scale, matrixB_scale,
-                                        0, n_blk, valid_m,
-                                        scheduler.get_num_tokens(expert_idx),
-                                        math_warp_offset,
-                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                        m_idx, kL1Groups, kIntermediateHidden,
-                                        smem_math_amax, a_lds_ht,
-                                        &smem_bar_count, &smem_bar_sense,
-                                        activation_clamp, fast_math);
-                                };
+                                    auto compute = [&](auto rows_tag) {
+                                        gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                                 decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
+                                                 kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                                 false, kRegOptTileKernel,
+                                                 kUseV41A128 && decltype(rows_tag)::value == 128>(
+                                            matrixA, l1_weights, expert_b_base_l1,
+                                            matrixA_scale, matrixB_scale,
+                                            0, n_blk, valid_m,
+                                            scheduler.get_num_tokens(expert_idx),
+                                            math_warp_offset,
+                                            slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                            slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                            m_idx, kL1Groups, kIntermediateHidden,
+                                            smem_math_amax, a_lds_ht,
+                                            &smem_bar_count, &smem_bar_sense,
+                                            activation_clamp, fast_math);
+                                    };
                                     if (valid_m <= 32) compute(std::integral_constant<int, 32>{});
                                     else if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
                                     else if (valid_m <= 96) compute(std::integral_constant<int, 96>{});
@@ -2150,7 +2155,7 @@ void mega_moe_fp8_kernel_unified(
                         // L2-W12X: 768-wide tiles with 12 math warps, plus the
                         // single 512-wide tail tile on the proven 8-warp layout.
                         // Dynamic BM64-V2 short-tile fast path when valid_m <= 64.
-                        constexpr int kALdsCap = kAStagesHT * BLOCK_M * BLOCK_K;
+                        constexpr int kALdsCap = kALdsBytes;
                         const uint32_t dst_ptr_lds = kL2DirectScatter
                             ? static_cast<uint32_t>(reinterpret_cast<size_t>(smem_dst_row_ptr))
                             : 0u;
@@ -2161,7 +2166,9 @@ void mega_moe_fp8_kernel_unified(
                                          BLOCK_K, decltype(waves_tag)::value, kIsInt8, true,
                                          kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
                                          kALdsCap, kUseInt8Combine,
-                                         kUseV41RowTail && decltype(n_tag)::value == 768>(
+                                         kUseV41RowTail && decltype(n_tag)::value == 768,
+                                         kUseV41A128 && decltype(n_tag)::value == 768 &&
+                                         decltype(row_tag)::value == 128>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
