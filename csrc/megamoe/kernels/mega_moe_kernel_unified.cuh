@@ -356,12 +356,12 @@ void mega_moe_fp8_kernel_unified(
         (kNumMathWarpsL2 == 12) && (kNumTotalWarps >= 12) &&
         (kL2TailOverlap == 0 ? (L2_SHAPE_N % kL2WideN == 0)
                              : (kL2TailOverlap == 256));
-    constexpr bool kUseV41RowTail =
-        kUseL2W12X && kL1BlockN == 768 && kNumTotalWarps == 12 && !kIsInt8 &&
-        kNumSMs == 64 && kNumDispatchSMs == 4 && kNumRanks == 8 &&
-        kHidden == 5120 && kIntermediateHidden == 2304 && (kNumTopk == 6 || kNumTopk == 3);
-    constexpr bool kUseV41A128 = kUseV41RowTail && BLOCK_M == 128 &&
-        kNumTopk == 6 && kNumExpertsPerRank == 52;
+    // The short L1 tiles use the same N fragments as the full tile. All
+    // launch waves must compute because the tails change the barrier count.
+    constexpr bool kL1ShortRows = !kIsInt8 && BLOCK_M == 128 && BLOCK_K == 64 &&
+        kL1BlockN == 768 && kNumMathWarps == 12 && kNumTotalWarps == kNumMathWarps &&
+        !kL1Mixed && !kL1HasTail;
+    constexpr bool kL2ShortRows = !kIsInt8 && kUseL2W12X && kNumTotalWarps == 12;
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
     constexpr uint32_t kL2TailN =
         L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 (V4.1) or 0 (exact)
@@ -554,25 +554,6 @@ void mega_moe_fp8_kernel_unified(
         : (BLOCK_M >= 256) ? 2u
         : (((BLOCK_M == 128 || BLOCK_M == 64) && kNumTotalWarps <= 12)
                ? 4u : 3u);
-    // Three LDS slots hold the current K128 pair and two prefetched pairs.
-    constexpr uint32_t kALdsBytes = (kUseV41A128 ? 6u : kAStagesHT) * BLOCK_M * BLOCK_K;
-    __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kALdsBytes];
-    constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
-    constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
-    constexpr bool kL2DirectScatter =
-        !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128) &&
-        (kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TileNCheck + 8u) * sizeof(hip_bfloat16)) &&
-        (((kL2WarpsCheck * 64u) % (kL2TileNCheck / 8u)) == 0) &&
-        (!kUseL2W12X || !kL2HasTail ||
-         ((8u * 64u) % (kL2TailN / 8u) == 0 &&
-          kAStagesHT * BLOCK_M * BLOCK_K >= 16u * (kL2TailN + 8u) * sizeof(hip_bfloat16)));
-    constexpr bool kUseInt8Combine =
-        kL2DirectScatter && (kHidden % 1024u == 0) &&
-        (kHidden + (kHidden / 64u) * sizeof(float) <= kHidden * sizeof(hip_bfloat16)) &&
-        ((kL2TileNCheck == 768u && kL2WarpsCheck == 12u) ||
-         (kL2TileNCheck == 512u && kL2WarpsCheck == 8u)) &&
-        (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
-
     // Per-warp expert counts for the scheduler live in registers now
     // (MegaMoEScheduler::stored_expert_counts); no SMEM table needed.
 
@@ -597,6 +578,43 @@ void mega_moe_fp8_kernel_unified(
         (BLOCK_M >= 256) ? 16u :
         ((kSiluNeededElems > 2 * kIntermediateHidden)
             ? kSiluNeededElems : 2 * kIntermediateHidden);
+    constexpr uint32_t kAPairBytes = 6u * BLOCK_M * BLOCK_K;
+    // Reserve alignment space for the static objects, plus the full dynamic
+    // expert table when it cannot alias the L1/L2 epilogue scratch.
+    constexpr uint32_t kExpertCounterBytes = kNumRanks && kNumExpertsPerRank
+        ? kNumRanks * kNumExpertsPerRank * sizeof(uint32_t)
+        : MEGA_MAX_RANKS * kMaxExpertsPerRank * sizeof(uint32_t);
+    constexpr uint32_t kDynamicCounterBytes =
+        kExpertCounterBytes <= kIntermediateHidden * 4u ? 0u :
+        ((kExpertCounterBytes + 255u) & ~255u);
+    constexpr size_t kPairLdsBytes = kAPairBytes + kSiluResultElems * sizeof(hip_bfloat16) +
+        sizeof(WorkspaceT) + sizeof(BufferSlices) + sizeof(SymBuffer) +
+        kPeerDeltaSlots * sizeof(int64_t) + BLOCK_M * sizeof(uint8_t*) +
+        2048u + kDynamicCounterBytes;
+    constexpr bool kPairAFits = DG_MEGAMOE_DBUG == 0 && kPairLdsBytes <= 64u * 1024u;
+    constexpr bool kL1PairA128 = kPairAFits && kL1ShortRows &&
+        L1_SHAPE_K % (2u * BLOCK_K) == 0 && kAStagesHT == 4;
+    constexpr bool kL2PairA128 = kPairAFits && kL2ShortRows &&
+        kHTGroupSize == 6u * BLOCK_K && L2_SHAPE_K % kHTGroupSize == 0 && kAStagesHT == 4;
+    constexpr uint32_t kALdsBytes = (kL1PairA128 || kL2PairA128)
+        ? kAPairBytes : kAStagesHT * BLOCK_M * BLOCK_K;
+    __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kALdsBytes];
+    constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
+    constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
+    constexpr bool kL2DirectScatter =
+        !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128) &&
+        (kALdsBytes >= 16u * (kL2TileNCheck + 8u) * sizeof(hip_bfloat16)) &&
+        (((kL2WarpsCheck * 64u) % (kL2TileNCheck / 8u)) == 0) &&
+        (!kUseL2W12X || !kL2HasTail ||
+         ((8u * 64u) % (kL2TailN / 8u) == 0 &&
+          kALdsBytes >= 16u * (kL2TailN + 8u) * sizeof(hip_bfloat16)));
+    constexpr bool kUseInt8Combine =
+        kL2DirectScatter && (kHidden % 1024u == 0) &&
+        (kHidden + (kHidden / 64u) * sizeof(float) <= kHidden * sizeof(hip_bfloat16)) &&
+        ((kL2TileNCheck == 768u && kL2WarpsCheck == 12u) ||
+         (kL2TileNCheck == 512u && kL2WarpsCheck == 8u)) &&
+        (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
+
     __shared__ __align__(16) hip_bfloat16 smem_silu_result[kSiluResultElems];
     static_assert(kLLGemm || (BLOCK_M >= 256) ||
                   (kSiluResultElems * sizeof(hip_bfloat16) >= kL2ScaleTableFloats * sizeof(float)),
@@ -1693,13 +1711,13 @@ void mega_moe_fp8_kernel_unified(
                                         activation_clamp, fast_math);
                                 }
                             } else {
-                                if constexpr (kUseV41RowTail) {
+                                if constexpr (kL1ShortRows) {
                                     auto compute = [&](auto rows_tag) {
                                         gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                                  decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
                                                  kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                                  false, kRegOptTileKernel,
-                                                 kUseV41A128 && decltype(rows_tag)::value == 128>(
+                                                 kL1PairA128 && decltype(rows_tag)::value == 128>(
                                             matrixA, l1_weights, expert_b_base_l1,
                                             matrixA_scale, matrixB_scale,
                                             0, n_blk, valid_m,
@@ -2159,15 +2177,15 @@ void mega_moe_fp8_kernel_unified(
                         const uint32_t dst_ptr_lds = kL2DirectScatter
                             ? static_cast<uint32_t>(reinterpret_cast<size_t>(smem_dst_row_ptr))
                             : 0u;
-                        if constexpr (kUseV41RowTail) {
+                        if constexpr (kL2ShortRows) {
                             auto compute_short_l2 = [&](auto row_tag, auto n_tag, auto waves_tag) {
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, decltype(row_tag)::value, decltype(n_tag)::value,
                                          BLOCK_K, decltype(waves_tag)::value, kIsInt8, true,
                                          kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
                                          kALdsCap, kUseInt8Combine,
-                                         kUseV41RowTail && decltype(n_tag)::value == 768,
-                                         kUseV41A128 && decltype(n_tag)::value == 768 &&
+                                         decltype(n_tag)::value == 768,
+                                         kL2PairA128 && decltype(n_tag)::value == 768 &&
                                          decltype(row_tag)::value == 128>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
@@ -2179,7 +2197,7 @@ void mega_moe_fp8_kernel_unified(
                                 if (valid_m <= 32) compute_short_l2(std::integral_constant<int, 32>{}, n_tag, waves_tag);
                                 else if (valid_m <= 64) compute_short_l2(std::integral_constant<int, 64>{}, n_tag, waves_tag);
                                 else if (valid_m <= 96) compute_short_l2(std::integral_constant<int, 96>{}, n_tag, waves_tag);
-                                else if (kUseV41RowTail && valid_m <= 112)
+                                else if (valid_m <= 112)
                                     compute_short_l2(std::integral_constant<int, 112>{}, n_tag, waves_tag);
                                 else compute_short_l2(std::integral_constant<int, 128>{}, n_tag, waves_tag);
                             };
@@ -2266,7 +2284,7 @@ void mega_moe_fp8_kernel_unified(
                         gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
                                  kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
-                                 kL2DirectScatter, kAStagesHT * BLOCK_M * BLOCK_K, kUseInt8Combine>(
+                                 kL2DirectScatter, kALdsBytes, kUseInt8Combine>(
                             matrixA, l2_weights, expert_b_base_l2,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
@@ -2281,7 +2299,7 @@ void mega_moe_fp8_kernel_unified(
                     }
                 } else {
                     // Same s_barrier mirror for the L2 GEMM stage barriers.
-                    const int l2_epi_subtiles = kUseV41RowTail
+                    const int l2_epi_subtiles = kL2ShortRows
                         ? (valid_m <= 32 ? 2 : valid_m <= 64 ? 4 : valid_m <= 96 ? 6 :
                            valid_m <= 112 ? 7 : 8)
                         : ((kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16));

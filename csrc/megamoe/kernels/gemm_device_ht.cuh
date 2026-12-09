@@ -1652,8 +1652,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                 if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
                 const float row_scale = row_scale_cache[m_loc];
                 float g4[kMmacVgprs], u4[kMmacVgprs];
-                if constexpr (!kIsInt8 && BLOCK_N == 768 && NUM_WARPS == 12 &&
-                              N == 4608 && K == 5120) {
+                if constexpr (!kIsInt8 && BLOCK_N == 768 && NUM_WARPS == 12) {
                     using FloatPair = vec<float, 2>;
                     const FloatPair row_pair{row_scale, row_scale};
                     #pragma unroll
@@ -1783,27 +1782,66 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // 16B stores.  Accumulators are dead here -- only silu_pk, scales and
     // addresses stay live.
 #ifndef DG_MEGA_L1_NOQUANT
+    constexpr float qmax = kIsInt8 ? 127.0f : 448.0f;
+    constexpr bool kSharedRowQuant =
+        kPairA128 && kEpilogueMRounds == 1 && kWarpsPerGroup == 12;
+    auto* const row_inv_scale = reinterpret_cast<float*>(a_lds);
+    if constexpr (kSharedRowQuant) {
+        static_assert(kAllWaveBarrier && NUM_WARPS == 12);
+        // The last A LDS reads retired at the publication barrier. Reuse that
+        // space for one reciprocal scale per row and emit the scale here.
+        const uint32_t row_count = (static_cast<uint32_t>(valid_m_u) + 15) & ~15u;
+        if (math_tid < row_count) {
+            const int row = static_cast<int>(math_tid);
+            float row_amax = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 12; w += 4) {
+                const float4 a4 = *reinterpret_cast<const float4*>(
+                    &smem_amax[row * NUM_WARPS + w]);
+                row_amax = fmaxf(row_amax,
+                    fmaxf(fmaxf(a4.x, a4.y), fmaxf(a4.z, a4.w)));
+            }
+            if (row < valid_m && m_block_start + row < M) {
+                const float clamped_amax = fmaxf(row_amax, 1.0e-4f);
+                row_inv_scale[row] = qmax * __frcp_rn(clamped_amax);
+                const float scale = clamped_amax * (1.0f / qmax);
+                const uint64_t sf_addr = reinterpret_cast<uint64_t>(
+                    &l2_sf[static_cast<int64_t>(m_idx + row) * sf_stride + group_idx]);
+                asm volatile("global_store_dword %0, %1, off\n\t"
+                             : : "v"(sf_addr), "v"(scale));
+            } else {
+                row_inv_scale[row] = 0.0f;
+            }
+        }
+        wait_lgkmcnt0_all_barrier_ht();
+    }
+
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
         if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const bool row_ok = row_ok_cache[m_loc];
-        float row_amax = 0.0f;
-        static_assert(kWarpsPerGroup % 4 == 0,
-                      "row-amax vectorized read needs groups of 4 warps");
-        #pragma unroll
-        for (int w = 0; w < kWarpsPerGroup; w += 4) {
-            const float4 a4 = *reinterpret_cast<const float4*>(
-                &smem_amax[row_local * NUM_WARPS + group_warp_base + w]);
-            row_amax = fmaxf(row_amax,
-                fmaxf(fmaxf(a4.x, a4.y), fmaxf(a4.z, a4.w)));
+        float scale = 0.0f;
+        float inv_scale;
+        if constexpr (kSharedRowQuant) {
+            inv_scale = row_inv_scale[row_local];
+        } else {
+            float row_amax = 0.0f;
+            static_assert(kWarpsPerGroup % 4 == 0,
+                          "row-amax vectorized read needs groups of 4 warps");
+            #pragma unroll
+            for (int w = 0; w < kWarpsPerGroup; w += 4) {
+                const float4 a4 = *reinterpret_cast<const float4*>(
+                    &smem_amax[row_local * NUM_WARPS + group_warp_base + w]);
+                row_amax = fmaxf(row_amax,
+                    fmaxf(fmaxf(a4.x, a4.y), fmaxf(a4.z, a4.w)));
+            }
+            constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
+            const float clamped_amax = fmaxf(row_amax, kIsInt8 ? 1.0e-6f : 1.0e-4f);
+            scale = clamped_amax * kInvQmax;
+            inv_scale = qmax * __frcp_rn(clamped_amax);
         }
-        const float qmax = kIsInt8 ? 127.0f : 448.0f;
-        constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
-        const float clamped_amax = fmaxf(row_amax, kIsInt8 ? 1.0e-6f : 1.0e-4f);
-        const float scale = clamped_amax * kInvQmax;
-        float inv_scale = qmax * __frcp_rn(clamped_amax);
         // Prevent -ffast-math from reassociating (s * (qmax * rcp)) into
         // separate (s * qmax) * rcp multiplies per element inside the loop.
         asm volatile("" : "+v"(inv_scale));
@@ -1926,7 +1964,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         }
         // One lane per row per group writes the scale (all lanes of the
         // group share row_amax; guard to the first warp of the group).
-        if (lane_id < 16 && row_ok &&
+        if (!kSharedRowQuant && lane_id < 16 && row_ok &&
             warp_id % kWarpsPerGroup == 0) {
             const uint64_t sf_addr = reinterpret_cast<uint64_t>(
                 &l2_sf[static_cast<int64_t>(m_idx + row_local) * sf_stride + group_idx]);
