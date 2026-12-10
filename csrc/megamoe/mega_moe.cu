@@ -555,13 +555,14 @@ static void fp8_mega_moe_launch(
     const int l2_dim = static_cast<int>(l2_sizes.size());
 
     int64_t ep_r1, ih2, hid1, ep_r2, hid2, ih;
-    // Weight layout detection: 3D / 6D = Marlin w6 (gate/up interleaved), 7D =
-    // native pair32 (gate/up separated halves).  Only the 7D layout can feed
-    // the decode phased kernel; both are produced by the same Python entry
-    // point (transform_weights_for_mega_moe), so callers never pick manually.
-    TORCH_CHECK((l1_dim == 7) == (l2_dim == 7),
-                "MegaMoE L1 and L2 must both use pair32 or both use w6 weights");
-    const bool pair32_weights = l1_dim == 7;
+    // Decode pair32 is 7D on both weights. Same-lane gate/up tags only
+    // the L1 w6 weight with a trailing singleton dimension.
+    const bool adjacent_gate_up = l1_dim == 7 && l1_sizes[6] == 1;
+    const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
+    TORCH_CHECK(pair32_weights == (l2_dim == 7),
+                "MegaMoE L1 and L2 must both use pair32 for phased decode");
+    TORCH_CHECK(!adjacent_gate_up || (!is_int8 && l2_dim == 6),
+                "Same-lane gate/up requires FP8 L1 and w6 L2 weights");
     if (l1_dim == 3) {
         ep_r1 = l1_sizes[0]; ih2 = l1_sizes[1]; hid1 = l1_sizes[2];
     } else if (l1_dim == 6 || l1_dim == 7) {
@@ -610,6 +611,14 @@ static void fp8_mega_moe_launch(
                 intermediate_hidden, " group_quant=", kGroupQuantSize,
                 " num_tokens=", num_tokens, " num_experts=", num_experts,
                 " num_ranks=", num_ranks);
+
+    if (adjacent_gate_up) {
+        TORCH_CHECK(l1_weights.is_contiguous() && hidden % 64 == 0 &&
+                    ih2 % 768 == 0 && l1_sizes[1] == hidden / 64 &&
+                    l1_sizes[2] == ih2 / 16 && l1_sizes[3] == 4 &&
+                    l1_sizes[4] == 16 && l1_sizes[5] == 16,
+                    "Same-lane L1 weights require contiguous [E, K/64, N/16, 4, 16, 16, 1]");
+    }
 
     // 7D pair32 layout: [E, K/64, N/32, 2, 4, 16, 16].  Shape alone cannot
     // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
@@ -1239,6 +1248,14 @@ static void fp8_mega_moe_launch(
                                    : w16l2w16_default_on) &&
         (hidden % 1024 == 0);
 
+    TORCH_CHECK(!adjacent_gate_up ||
+                (use_ht && !decode_buffer && block_m_ht == 128 && ht_lb == 768 &&
+                 (block_n_ht == 768 ||
+                  (block_n_ht == 512 && use_w12p &&
+                   !use_l1w16 && !use_w16_l2w12 && !use_w16_l2w16))),
+                "Same-lane gate/up requires FP8 HT BM128/BK64 with full BN768/12-wave L1; "
+                "repack with the default layout for other paths");
+
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -1246,6 +1263,8 @@ static void fp8_mega_moe_launch(
         : static_cast<size_t>(intermediate_hidden) * 4;
     const size_t smem_bytes_ht =
         (expert_count_bytes <= ht_static_capacity ? 0 : expert_count_aligned);
+#else
+    TORCH_CHECK(!adjacent_gate_up, "Same-lane gate/up requires HT support in this build");
 #endif
 
 #if !defined(DG_MEGA_SKIP_LL)
@@ -1337,7 +1356,7 @@ static void fp8_mega_moe_launch(
                 "[cfg] rank=%d/%d tokens=%lld max=%lld all=%lld expected=%.1f "
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
-                "lb=%d mathw=%d smem=%zu\n",
+                "lb=%d mathw=%d smem=%zu l1_same_lane=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1359,7 +1378,7 @@ static void fp8_mega_moe_launch(
                    intermediate_hidden % 384 == 0) ? "w12p"
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
-                cfg_lb, cfg_math, cfg_smem);
+                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1491,8 +1510,18 @@ static void fp8_mega_moe_launch(
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
+    #define LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, BN, L2_WAVES) \
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, \
+            12, 12, 2, 2, BN, false, EPR, NR, DG_MEGA_KRING, 768, L2_WAVES, 0, false, 0, true> \
+                <<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
     #define LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR)
+        do { \
+            if (adjacent_gate_up) { \
+                LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 512, 8); \
+            } else { \
+                LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); \
+            } \
+        } while (0)
 
     // BM=144/BK=64 (mult-of-16 M tiles >128): BN256, selectable launch bounds.
     // SMEM: NTW12 = ~57KB, NTW16 = ~62KB (amax scratch overlaid on silu_result).
@@ -1660,7 +1689,9 @@ static void fp8_mega_moe_launch(
                when 2*ih tiles by it (V4.1), otherwise it stays BN512/8 warps \
                (hy4: 2*ih = 4096). */ \
             if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
-                LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                if (adjacent_gate_up) { \
+                    LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 768, 12); } \
+                else { LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
             else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
                 if (use_l1w12) { \
                     LAUNCH_BN768_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
@@ -2078,6 +2109,8 @@ static void fp8_mega_moe_launch(
 #endif
 
     #undef LAUNCH_MEGA_MOE_HT
+    #undef LAUNCH_HT_SAME_LANE
+    #undef LAUNCH_W12P_SEL
     #undef LAUNCH_HT_FOR_SMS
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM64
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM64_BN512

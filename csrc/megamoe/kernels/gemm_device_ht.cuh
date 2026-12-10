@@ -888,7 +888,8 @@ template <int32_t N, int K,
           int NUM_WARPS = 8, bool kIsInt8 = false,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
           int kGroupSizeArg = 0, bool kAbsNColBaseArg = false,
-          bool kRegOptArg = false, bool kPairA128 = false>
+          bool kRegOptArg = false, bool kPairA128 = false,
+          bool kAdjacentGateUp = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -1589,6 +1590,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // carry the same bf16 precision the GMEM staging used.  N-fragments are
     // processed in two halves so acc[m][first-half] dies early.
     constexpr bool kHalfWavePair = !kNonUniformFrags && ((kNFragMax % 2) == 0);
+    static_assert(!kAdjacentGateUp || (!kIsInt8 && kHalfWavePair));
     constexpr int kSiluSlots = kHalfWavePair ? (kNFragMax / 2) : kNFragMax;
     constexpr int kFragHalf = (kNFragMax + 1) / 2;
     // Row-round count of the fused epilogue.  With half-wave pairing (kSiluSlots
@@ -1669,10 +1671,14 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                             : "v"(row_pair), "v"(c0_pair), "v"(c1_pair));
                         #pragma unroll
                         for (int lane_col = 0; lane_col < 2; ++lane_col) {
-                            const float send = lane_group < 2 ? v1[lane_col] : v0[lane_col];
-                            const float receive = __shfl_xor(send, 32);
-                            const float g = lane_group < 2 ? v0[lane_col] : receive;
-                            const float u = lane_group < 2 ? receive : v1[lane_col];
+                            float g = v0[lane_col];
+                            float u = v1[lane_col];
+                            if constexpr (!kAdjacentGateUp) {
+                                const float send = lane_group < 2 ? u : g;
+                                const float receive = __shfl_xor(send, 32);
+                                g = lane_group < 2 ? g : receive;
+                                u = lane_group < 2 ? receive : u;
+                            }
                             g4[i + lane_col] = fminf(g, activation_clamp);
                             u4[i + lane_col] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
                         }
@@ -1682,10 +1688,14 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                     for (int i = 0; i < kMmacVgprs; ++i) {
                         const float v0 = MmaT::to_float(acc[m_loop][2 * p][i]) * row_scale * c0[i];
                         const float v1 = MmaT::to_float(acc[m_loop][2 * p + 1][i]) * row_scale * c1[i];
-                        const float send_v = (lane_group < 2) ? v1 : v0;
-                        const float recv_v = __shfl_xor(send_v, 32);
-                        const float g = (lane_group < 2) ? v0 : recv_v;
-                        const float u = (lane_group < 2) ? recv_v : v1;
+                        float g = v0;
+                        float u = v1;
+                        if constexpr (!kAdjacentGateUp) {
+                            const float send = lane_group < 2 ? u : g;
+                            const float receive = __shfl_xor(send, 32);
+                            g = lane_group < 2 ? g : receive;
+                            u = lane_group < 2 ? receive : u;
+                        }
                         g4[i] = fminf(g, activation_clamp);
                         u4[i] = fminf(fmaxf(u, -activation_clamp), activation_clamp);
                     }

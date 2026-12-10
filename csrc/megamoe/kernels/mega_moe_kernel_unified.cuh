@@ -167,7 +167,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kNumMathWarpsL2Arg = 0,
           uint32_t kHTGroupSizeArg = 0,
           bool kL1TailAllWarps = false,
-          uint32_t kL1WideTilesArg = 0>
+          uint32_t kL1WideTilesArg = 0,
+          bool kAdjacentGateUp = false>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -361,6 +362,8 @@ void mega_moe_fp8_kernel_unified(
     constexpr bool kL1ShortRows = !kIsInt8 && BLOCK_M == 128 && BLOCK_K == 64 &&
         kL1BlockN == 768 && kNumMathWarps == 12 && kNumTotalWarps == kNumMathWarps &&
         !kL1Mixed && !kL1HasTail;
+    static_assert(!kAdjacentGateUp || kL1ShortRows,
+                  "Same-lane gate/up requires the full-width FP8 HT L1 layout");
     constexpr bool kL2ShortRows = !kIsInt8 && kUseL2W12X && kNumTotalWarps == 12;
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
     constexpr uint32_t kL2TailN =
@@ -1666,92 +1669,38 @@ void mega_moe_fp8_kernel_unified(
                                     activation_clamp, fast_math);
                             }
                         } else {
-                            // No L1 tail (kL1HasTail == false, the production
-                            // shape): instantiate the exact pre-L1W12
-                            // specialization -- omitting kGroupSizeArg keeps
-                            // the same template arguments the baseline used
-                            // before the 12-wave work, so its codegen is not
-                            // perturbed by an extra parameter (kGS then falls
-                            // back to BLOCK_N/2 == kHTGroupSize anyway).
-                            // Dynamic BM64-V2 short-tile fast path (A3): when a BM128
-                            // tail M-block has valid_m <= 64, run 4 M-subtiles instead
-                            // of 8 to cut wasted MFMAs and epilogue work in half.
-                            if constexpr (BLOCK_M == 128 && BLOCK_K == 64) {
-                                if (valid_m <= 64) {
-                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                             64, kL1BlockN, BLOCK_K,
-                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                             false, kRegOptTileKernel>(
-                                        matrixA, l1_weights, expert_b_base_l1,
-                                        matrixA_scale, matrixB_scale,
-                                        0, n_blk, valid_m,
-                                        scheduler.get_num_tokens(expert_idx),
-                                        math_warp_offset,
-                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                        m_idx, kL1Groups, kIntermediateHidden,
-                                        smem_math_amax, a_lds_ht,
-                                        &smem_bar_count, &smem_bar_sense,
-                                        activation_clamp, fast_math);
-                                } else {
-                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                             BLOCK_M, kL1BlockN, BLOCK_K,
-                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                             false, kRegOptTileKernel>(
-                                        matrixA, l1_weights, expert_b_base_l1,
-                                        matrixA_scale, matrixB_scale,
-                                        0, n_blk, valid_m,
-                                        scheduler.get_num_tokens(expert_idx),
-                                        math_warp_offset,
-                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                        m_idx, kL1Groups, kIntermediateHidden,
-                                        smem_math_amax, a_lds_ht,
-                                        &smem_bar_count, &smem_bar_sense,
-                                        activation_clamp, fast_math);
-                                }
+                            auto compute = [&](auto rows_tag) {
+                                gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                         decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                         false, kRegOptTileKernel,
+                                         kL1PairA128 && decltype(rows_tag)::value == 128,
+                                         kAdjacentGateUp>(
+                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA_scale, matrixB_scale,
+                                    0, n_blk, valid_m,
+                                    scheduler.get_num_tokens(expert_idx),
+                                    math_warp_offset,
+                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    smem_math_amax, a_lds_ht,
+                                    &smem_bar_count, &smem_bar_sense,
+                                    activation_clamp, fast_math);
+                            };
+                            // Select the full-width FP8 row tiles before the
+                            // generic BM128/BK64 fallback.
+                            if constexpr (kL1ShortRows) {
+                                if (valid_m <= 32) compute(std::integral_constant<int, 32>{});
+                                else if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
+                                else if (valid_m <= 96) compute(std::integral_constant<int, 96>{});
+                                else if (valid_m <= 112) compute(std::integral_constant<int, 112>{});
+                                else compute(std::integral_constant<int, 128>{});
+                            } else if constexpr (BLOCK_M == 128 && BLOCK_K == 64) {
+                                if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
+                                else compute(std::integral_constant<int, BLOCK_M>{});
                             } else {
-                                if constexpr (kL1ShortRows) {
-                                    auto compute = [&](auto rows_tag) {
-                                        gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                                 decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
-                                                 kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                                 false, kRegOptTileKernel,
-                                                 kL1PairA128 && decltype(rows_tag)::value == 128>(
-                                            matrixA, l1_weights, expert_b_base_l1,
-                                            matrixA_scale, matrixB_scale,
-                                            0, n_blk, valid_m,
-                                            scheduler.get_num_tokens(expert_idx),
-                                            math_warp_offset,
-                                            slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                            slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                            m_idx, kL1Groups, kIntermediateHidden,
-                                            smem_math_amax, a_lds_ht,
-                                            &smem_bar_count, &smem_bar_sense,
-                                            activation_clamp, fast_math);
-                                    };
-                                    if (valid_m <= 32) compute(std::integral_constant<int, 32>{});
-                                    else if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
-                                    else if (valid_m <= 96) compute(std::integral_constant<int, 96>{});
-                                    else if (valid_m <= 112) compute(std::integral_constant<int, 112>{});
-                                    else compute(std::integral_constant<int, 128>{});
-                                } else {
-                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                             BLOCK_M, kL1BlockN, BLOCK_K,
-                                             kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
-                                                 false, kRegOptTileKernel>(
-                                        matrixA, l1_weights, expert_b_base_l1,
-                                        matrixA_scale, matrixB_scale,
-                                        0, n_blk, valid_m,
-                                        scheduler.get_num_tokens(expert_idx),
-                                        math_warp_offset,
-                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                        m_idx, kL1Groups, kIntermediateHidden,
-                                        smem_math_amax, a_lds_ht,
-                                        &smem_bar_count, &smem_bar_sense,
-                                        activation_clamp, fast_math);
-                                }
+                                compute(std::integral_constant<int, BLOCK_M>{});
                             }
                         }
                     }

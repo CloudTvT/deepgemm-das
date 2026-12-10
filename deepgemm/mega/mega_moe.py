@@ -766,15 +766,17 @@ def transform_int8_weights_for_mega_moe(
 
 
 def interleave_gate_up_weights(
-    l1_weights: torch.Tensor,  # [E, 2*ih, K] BF16
+    l1_weights: torch.Tensor,  # [E, 2*ih, K]
+    *,
+    granularity: int = 8,
 ) -> torch.Tensor:
-    """Interleave gate/up rows with granularity 8 in the N (output) dimension.
+    """Interleave gate/up rows in the N (output) dimension.
 
     Input layout (separated halves):
       rows [0, ih)       = gate weights
       rows [ih, 2*ih)    = up weights
 
-    Output layout (interleaved, granularity 8):
+    Default output layout (granularity 8):
       rows [0, 8)        = gate[0:8]
       rows [8, 16)       = up[0:8]
       rows [16, 24)      = gate[8:16]
@@ -787,26 +789,23 @@ def interleave_gate_up_weights(
     E, N, K = l1_weights.shape
     assert N % 2 == 0, f"N must be even, got {N}"
     ih = N // 2
-    assert ih % 8 == 0, f"intermediate_hidden must be divisible by 8, got {ih}"
-    gate = l1_weights[:, :ih, :]  # [E, ih, K]
-    up = l1_weights[:, ih:, :]    # [E, ih, K]
-    # Reshape to groups of 8, stack gate/up, then interleave
-    gate = gate.reshape(E, ih // 8, 8, K)
-    up = up.reshape(E, ih // 8, 8, K)
-    # Stack: [E, ih//8, 2, 8, K] → [E, ih//8, 16, K] → [E, 2*ih, K]
-    interleaved = torch.stack([gate, up], dim=2)  # [E, ih//8, 2, 8, K]
-    interleaved = interleaved.reshape(E, 2 * ih, K)
+    assert ih % granularity == 0, f"intermediate_hidden must be divisible by {granularity}, got {ih}"
+    gate = l1_weights[:, :ih, :].reshape(E, ih // granularity, granularity, K)
+    up = l1_weights[:, ih:, :].reshape(E, ih // granularity, granularity, K)
+    interleaved = torch.stack([gate, up], dim=2).reshape(E, N, K)
     return interleaved.contiguous()
 
 
 def interleave_gate_up_scales(
     l1_scales: torch.Tensor,  # [E, 2*ih] FP32
+    *,
+    granularity: int = 8,
 ) -> torch.Tensor:
-    """Interleave gate/up per-channel scales with granularity 8.
+    """Interleave gate/up per-channel scales.
 
     Must match the weight interleaving from interleave_gate_up_weights.
     """
-    return interleave_gate_up_weights(l1_scales.unsqueeze(-1)).squeeze(-1)
+    return interleave_gate_up_weights(l1_scales.unsqueeze(-1), granularity=granularity).squeeze(-1)
 
 
 def tile256_gate_up(x: torch.Tensor) -> torch.Tensor:
@@ -889,12 +888,12 @@ def transform_weights_for_mega_moe(
     l2_weights,
     mode: str = "w8a8",
     tile256: bool = True,
+    *,
+    l1_gate_up_same_lane: bool = False,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
-    Signature and return convention are unchanged.  Which BYTE LAYOUT is
-    produced is decided by the same env/capacity+shape predicate as the
-    SymmBuffer, so the caller stays unaware:
+    By default the SymmBuffer selection determines the weight layout:
 
       decode selected (explicit MEGAMOE_W8A8_DECODE_OPT_ENABLE=1, or auto when the
         recorded capacity is <= threshold) and this model shape has a compiled
@@ -906,6 +905,10 @@ def transform_weights_for_mega_moe(
     The capacity hint comes from ``set_megamoe_w8a8_decode_opt_max_tokens`` (or a
     SymmBuffer that was created first). Without a hint, FP8 assumes a capacity
     of 256, and INT8 retains W6 unless decode is explicitly enabled.
+
+    With ``l1_gate_up_same_lane=True``, L1 uses 16-channel gate/up interleaving
+    for FP8 HT BM128/BK64 with the full BN768/12-wave L1 tile. The returned L1
+    tensor carries a trailing singleton layout tag. L2 uses ordinary w6.
 
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
@@ -923,6 +926,8 @@ def transform_weights_for_mega_moe(
       ``(l1_w, l2_w)`` for bare-tensor inputs.
     """
     if mode in ("w4a8", "wfp4a8"):
+        if l1_gate_up_same_lane:
+            raise ValueError("same-lane gate/up is only supported for FP8 HT weights")
         packed = _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
         if mode == "w4a8":
             if (
@@ -999,6 +1004,14 @@ def transform_weights_for_mega_moe(
         and _weight_shape_is_decode_capable(l1_weights, l2_weights)
     )
 
+    if l1_gate_up_same_lane:
+        if l1_weights.dtype != torch.float8_e4m3fn or l2_weights.dtype != torch.float8_e4m3fn:
+            raise ValueError("same-lane gate/up requires FP8 weights")
+        if use_decode_pack:
+            raise ValueError("same-lane gate/up requires the HT path. Disable phased decode before packing.")
+        if l1_weights.size(1) % 768 != 0 or l1_weights.size(2) % 64 != 0:
+            raise ValueError("same-lane gate/up requires full BN768/BK64 tiles in L1")
+
     if use_decode_pack:
         # The decode tile consumes separated gate/up halves, so the weights and
         # their per-channel scales are packed as-is (NO granularity-8
@@ -1015,11 +1028,12 @@ def transform_weights_for_mega_moe(
     # GEMM packers produce pair32 for the phased decode layout.
     from deepgemm.m_group_gemm import pack_int8_weight_w6_ll as marlin_pack
 
-    # L1: interleave gate/up (granularity 8) so each BLOCK_N tile holds
-    # equal gate/up columns -> per-tile SwiGLU in the L1 epilogue.
-    l1_w6 = marlin_pack(interleave_gate_up_weights(l1_weights).contiguous().clone())
+    granularity = 16 if l1_gate_up_same_lane else 8
+    l1_w6 = marlin_pack(interleave_gate_up_weights(l1_weights, granularity=granularity))
+    if l1_gate_up_same_lane:
+        l1_w6 = l1_w6.unsqueeze(-1)
     if l1_sf is not None:
-        l1_sf = interleave_gate_up_scales(l1_sf)
+        l1_sf = interleave_gate_up_scales(l1_sf, granularity=granularity)
     l2_w6 = marlin_pack(l2_weights.contiguous().clone())
 
     if l1_sf is None and l2_sf is None:
