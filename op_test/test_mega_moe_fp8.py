@@ -1364,11 +1364,12 @@ def test(
     # If your flow creates SymmBuffer first, its __init__ already records the
     # capacity via set_megamoe_w8a8_decode_opt_max_tokens, and this call is unnecessary.
     megamoe.set_megamoe_w8a8_decode_opt_max_tokens(max_tokens)
+    paired_gate_up = os.environ.get("DG_TEST_PAIRED_GATE_UP")
     transformed_l1_weights, transformed_l2_weights = \
         megamoe.transform_weights_for_mega_moe(
             (l1_weights_fp8, l1_weights_sf),
             (l2_weights_fp8, l2_weights_sf),
-            l1_gate_up_same_lane=os.environ.get("DG_TEST_PAIRED_GATE_UP") == "1")
+            l1_gate_up_same_lane=None if paired_gate_up is None else paired_gate_up == "1")
     # Reference paths keep their own non-interleaved Marlin l1 weights.
     # gfx938 marlin_fp8_contiguous_weight now returns the pair32 pack that
     # the upstream masked/contiguous pair32 GEMMs consume.

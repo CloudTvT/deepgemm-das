@@ -889,7 +889,7 @@ def transform_weights_for_mega_moe(
     mode: str = "w8a8",
     tile256: bool = True,
     *,
-    l1_gate_up_same_lane: bool = False,
+    l1_gate_up_same_lane: Optional[bool] = None,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
@@ -899,16 +899,16 @@ def transform_weights_for_mega_moe(
         recorded capacity is <= threshold) and this model shape has a compiled
         decode instance -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16] with the
         gate/up halves SEPARATED (what the decode phased tile consumes).
-      otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16] with gate/up
-        interleaved at granularity 8 (what the unified LL/HT kernels consume).
+      otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16].
 
     The capacity hint comes from ``set_megamoe_w8a8_decode_opt_max_tokens`` (or a
     SymmBuffer that was created first). Without a hint, FP8 assumes a capacity
     of 256, and INT8 retains W6 unless decode is explicitly enabled.
 
-    With ``l1_gate_up_same_lane=True``, L1 uses 16-channel gate/up interleaving
-    for FP8 HT BM128/BK64 with the full BN768/12-wave L1 tile. The returned L1
-    tensor carries a trailing singleton layout tag. L2 uses ordinary w6.
+    FP8 unified L1 defaults to 16-channel gate/up interleaving when all
+    selected L1 tiles preserve the fragment pairs. The packed L1 tensor
+    carries a trailing singleton layout tag. Pass
+    ``l1_gate_up_same_lane=False`` to select granularity 8. L2 uses ordinary w6.
 
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
@@ -927,7 +927,7 @@ def transform_weights_for_mega_moe(
     """
     if mode in ("w4a8", "wfp4a8"):
         if l1_gate_up_same_lane:
-            raise ValueError("same-lane gate/up is only supported for FP8 HT weights")
+            raise ValueError("same-lane gate/up is only supported for unified FP8 weights")
         packed = _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
         if mode == "w4a8":
             if (
@@ -1004,13 +1004,21 @@ def transform_weights_for_mega_moe(
         and _weight_shape_is_decode_capable(l1_weights, l2_weights)
     )
 
+    fp8_weights = l1_weights.dtype == torch.float8_e4m3fn and l2_weights.dtype == torch.float8_e4m3fn
+    if l1_gate_up_same_lane is None:
+        can_pack_same_lane = getattr(_C, "_can_pack_fp8_unified_same_lane", None)
+        l1_gate_up_same_lane = bool(
+            fp8_weights and not use_decode_pack and can_pack_same_lane
+            and can_pack_same_lane(l1_weights.size(1), l1_weights.size(2))
+        )
+
     if l1_gate_up_same_lane:
-        if l1_weights.dtype != torch.float8_e4m3fn or l2_weights.dtype != torch.float8_e4m3fn:
+        if not fp8_weights:
             raise ValueError("same-lane gate/up requires FP8 weights")
         if use_decode_pack:
-            raise ValueError("same-lane gate/up requires the HT path. Disable phased decode before packing.")
-        if l1_weights.size(1) % 768 != 0 or l1_weights.size(2) % 64 != 0:
-            raise ValueError("same-lane gate/up requires full BN768/BK64 tiles in L1")
+            raise ValueError("same-lane gate/up requires the unified LL/HT path. Disable phased decode before packing.")
+        if l1_weights.size(1) % 256 != 0 or l1_weights.size(2) % 64 != 0:
+            raise ValueError("same-lane gate/up requires L1 compatible with 256-column LL tiles and K64 packing")
 
     if use_decode_pack:
         # The decode tile consumes separated gate/up halves, so the weights and

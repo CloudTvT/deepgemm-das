@@ -305,10 +305,9 @@ __device__ void gemm_channelwise_tile(
 // Fused variant of gemm_channelwise_tile for the L1 GEMM: SwiGLU + group-wise
 // quantization folded into the GEMM epilogue (FP8 or INT8 via kIsInt8).
 //
-// Requires N_REPEAT == 2 and BLOCK_N == 2 * (NUM_WARPS * WARP_N).  Weights
-// use granularity-8 gate/up interleave, so within a fragment's 16 raw cols
-// the gate col c (< 8) pairs with up col c + 8; the partner value lives in
-// lane ^ 32 (one __shfl_xor per element, same scheme as the HT epilogue).
+// Requires two 16-column fragments per warp. With granularity-8 weights,
+// gate/up pair within one fragment across lane ^ 32. With granularity-16
+// weights, each warp loads consecutive gate/up fragments into the same lane.
 //
 // Fragment mapping (same as gemm_channelwise_tile): lane l holds row
 // (l % 16 + m * 16), columns ((l / 16) * 4 + i) inside the warp's 16-column
@@ -334,7 +333,7 @@ template <int32_t N, int K,
           int BLOCK_M = 16, int BLOCK_N = 256, int BLOCK_K = 64,
           int WARP_N = 16, int NUM_WARPS = 4,
           int32_t PIPE_STAGE_T = 2,
-          bool kIsInt8 = false>
+          bool kIsInt8 = false, bool kAdjacentGateUp = false>
 __device__ void gemm_channelwise_tile_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB,
@@ -367,7 +366,9 @@ __device__ void gemm_channelwise_tile_silu_quant(
     static_assert(BLOCK_N % (NUM_WARPS * WARP_N) == 0,
                   "BLOCK_N must cover all warps evenly");
     static_assert(BLOCK_M % 16 == 0, "BLOCK_M must be a multiple of the 16-row MMA tile");
-    static_assert(N_REPEAT == 2, "fused silu requires gate/up pairing in-thread");
+    static_assert(N_REPEAT == 2 && WARP_N == MMA_N,
+                  "LL fused SwiGLU requires two 16-column fragments per warp");
+    static_assert(!kAdjacentGateUp || !kIsInt8, "Same-lane gate/up is FP8 only");
 
     constexpr int LD_BITS_PER_THREAD = 128;
     constexpr int ELEMENT_BITS = sizeof(char) * 8;
@@ -402,7 +403,9 @@ __device__ void gemm_channelwise_tile_silu_quant(
     v_type rB[PIPE_STAGE][N_REPEAT];
     typename GemmCwTraits<kIsInt8>::acc_t rC[M_TILES][N_REPEAT] = {};
 
-    const int32_t warp_offset_N = warp_idx * LD_ELEMENTS_PER_WARP;
+    constexpr int kFragmentStride = kAdjacentGateUp ? 1 : NUM_WARPS;
+    const int32_t first_frag = warp_idx * (kAdjacentGateUp ? N_REPEAT : 1);
+    const int32_t warp_offset_N = first_frag * LD_ELEMENTS_PER_WARP;
     const int32_t lane_offset_M_ = ld_row_ * LD_M_ROW_STRIDE + ld_col_ * LD_M_COL_STRIDE;
     const int32_t lane_offset_N = ld_row_N * LD_N_ROW_STRIDE + ld_col * LD_N_COL_STRIDE;
 
@@ -425,7 +428,7 @@ __device__ void gemm_channelwise_tile_silu_quant(
         const vec<float, MMA_C_REGS>* p_ws =
             reinterpret_cast<const vec<float, MMA_C_REGS>*>(
                 matrixB_scale
-                + (i * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS);
+                + (first_frag + i * kFragmentStride) * MMA_N + ld_col * MMA_C_REGS);
         weight_scale[i] = p_ws[0];
     }
 
@@ -441,7 +444,7 @@ __device__ void gemm_channelwise_tile_silu_quant(
         for (int n = 0; n < N_REPEAT; ++n) {
             const vec<int32_t, 4>* addr_b = reinterpret_cast<const vec<int32_t, 4>*>(
                 cur_N_warp_base + k * LD_N_ITERK_STRIDE
-                + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
+                + lane_offset_N + n * kFragmentStride * LD_ELEMENTS_PER_WARP);
             rB[k % PIPE_STAGE][n].int_arr[0] = addr_b[0];
         }
     }
@@ -458,7 +461,7 @@ __device__ void gemm_channelwise_tile_silu_quant(
         for (int n = 0; n < N_REPEAT; ++n) {
             const vec<int32_t, 4>* addr_b = reinterpret_cast<const vec<int32_t, 4>*>(
                 cur_N_warp_base + k * LD_N_ITERK_STRIDE
-                + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
+                + lane_offset_N + n * kFragmentStride * LD_ELEMENTS_PER_WARP);
             rB[k % PIPE_STAGE][n].int_arr[0] = addr_b[0];
         }
 
@@ -500,21 +503,28 @@ __device__ void gemm_channelwise_tile_silu_quant(
     }
 
     // ============ Fused SwiGLU + group-wise quant epilogue (FP8/INT8) ======
-    // Granularity-8 gate/up interleave: within a fragment's 16 raw cols,
-    // cols c<8 are gate and c+8 the paired up.  Lane group lg=lane_id/16
-    // holds cols lg*4..+3, so the gate/up partner lives in lane ^32;
-    // both halves recompute the same silu(g)*u product.  Out col of frag n
-    // (warp w), col c: n_blk*HALF_BN + n*(HALF_BN/N_REPEAT) + w*8 + c%8.
-    float silu_v[M_TILES][N_REPEAT][MMA_C_REGS];
+    constexpr int kSiluFragments = kAdjacentGateUp ? N_REPEAT / 2 : N_REPEAT;
+    float silu_v[M_TILES][kSiluFragments][MMA_C_REGS];
     #pragma unroll
     for (int m = 0; m < M_TILES; ++m) {
         float lane_amax = 0.0f;
         #pragma unroll
-        for (int n = 0; n < N_REPEAT; ++n) {
+        for (int n = 0; n < kSiluFragments; ++n) {
+            const int gate_frag = kAdjacentGateUp ? 2 * n : n;
             #pragma unroll
             for (int i = 0; i < MMA_C_REGS; ++i) {
-                const float v = static_cast<float>(rC[m][n][i])
-                    * input_scale[m] * weight_scale[n][i];
+                const float v = static_cast<float>(rC[m][gate_frag][i])
+                    * input_scale[m] * weight_scale[gate_frag][i];
+                float g, u;
+                if constexpr (kAdjacentGateUp) {
+                    g = v;
+                    u = static_cast<float>(rC[m][gate_frag + 1][i])
+                        * input_scale[m] * weight_scale[gate_frag + 1][i];
+                } else {
+                    const float partner = __shfl_xor(v, 32);
+                    g = (ld_col < 2) ? v : partner;
+                    u = (ld_col < 2) ? partner : v;
+                }
 #ifdef DG_MEGA_DUMP_SILU
                 // Precision bisect: dump the dequantized accumulator `v` at its
                 // raw (interleaved) L1 column, [pool_row<128][N] bf16.
@@ -522,14 +532,15 @@ __device__ void gemm_channelwise_tile_silu_quant(
                     const int32_t dbg_row = m_idx + ld_row + m * 16;
                     if (dbg_row < gridDim.x * kHTL2ScratchBlockM) {
                         const int32_t raw_col = n_blk * BLOCK_N
-                            + (n * NUM_WARPS + warp_idx) * 16 + ld_col * 4 + i;
+                            + (first_frag + gate_frag * kFragmentStride) * MMA_N
+                            + ld_col * MMA_C_REGS + i;
                         dbg_v[dbg_row * N + raw_col] = hip_bfloat16(v);
+                        if constexpr (kAdjacentGateUp) {
+                            dbg_v[dbg_row * N + raw_col + MMA_N] = hip_bfloat16(u);
+                        }
                     }
                 }
 #endif
-                const float partner = __shfl_xor(v, 32);
-                const float g = (ld_col < 2) ? v : partner;
-                const float u = (ld_col < 2) ? partner : v;
                 const float s = swiglu_nv(g, u, activation_clamp, fast_math);
                 silu_v[m][n][i] = s;
                 lane_amax = fmaxf(lane_amax, fabsf(s));
@@ -568,7 +579,7 @@ __device__ void gemm_channelwise_tile_silu_quant(
 
         if (row < valid_m) {
             #pragma unroll
-            for (int n = 0; n < N_REPEAT; ++n) {
+            for (int n = 0; n < kSiluFragments; ++n) {
                 float q[MMA_C_REGS];
                 #pragma unroll
                 for (int i = 0; i < MMA_C_REGS; ++i) {
@@ -591,16 +602,19 @@ __device__ void gemm_channelwise_tile_silu_quant(
                                    << (i * 8));
                     }
                 }
-                // Out bytes 0-3 live in lg0 lanes (row r -> lane r), 4-7 in
-                // lg1 (lane r+16); lg2/lg3 are duplicates.  Gather into
-                // lane r for one 8B store per fragment.
-                uint2 packed2;
-                packed2.x = __shfl(packed, lane_id & 15);
-                packed2.y = __shfl(packed, (lane_id & 15) + 16);
-                if (lane_id < 16) {
-                    *reinterpret_cast<uint2*>(
-                        l2_token_out + (m_idx + row) * ih
-                        + n_blk * HALF_BN + n * FRAG_OUT + warp_idx * 8) = packed2;
+                auto* dst = l2_token_out + (m_idx + row) * ih + n_blk * HALF_BN;
+                if constexpr (kAdjacentGateUp) {
+                    // Each lane owns four distinct columns of its warp's output.
+                    *reinterpret_cast<uint32_t*>(
+                        dst + warp_idx * MMA_N + ld_col * MMA_C_REGS) = packed;
+                } else {
+                    // Only the first two lane groups have distinct output bytes.
+                    uint2 packed2;
+                    packed2.x = __shfl(packed, lane_id & 15);
+                    packed2.y = __shfl(packed, (lane_id & 15) + 16);
+                    if (lane_id < 16) {
+                        *reinterpret_cast<uint2*>(dst + n * FRAG_OUT + warp_idx * 8) = packed2;
+                    }
                 }
             }
         }

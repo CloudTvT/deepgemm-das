@@ -149,6 +149,22 @@ __device__ __forceinline__ void megamoe_gstore_token_unrolled(
 }
 #endif
 
+constexpr bool l1_tile_has_gate_up_pairs(uint32_t columns, uint32_t math_waves) {
+    return columns > 0 && math_waves > 0 && columns % (32 * math_waves) == 0;
+}
+
+constexpr bool ht_l1_has_gate_up_pairs(uint32_t columns, uint32_t tile_n,
+                                      uint32_t math_waves, bool tail_all_waves,
+                                      uint32_t wide_tiles) {
+    if (!l1_tile_has_gate_up_pairs(tile_n, math_waves)) return false;
+    if (wide_tiles != 0) {
+        const uint32_t wide_columns = wide_tiles * tile_n;
+        return columns >= wide_columns && (columns - wide_columns) % 512 == 0;
+    }
+    const uint32_t tail = columns % tile_n;
+    return tail == 0 || l1_tile_has_gate_up_pairs(tail, tail_all_waves ? math_waves : 8);
+}
+
 template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kBlockMTile = 128,
           uint32_t kBlockKTile = 64,
@@ -281,7 +297,8 @@ void mega_moe_fp8_kernel_unified(
     // GEMM tile constants
     constexpr uint32_t BLOCK_M = kBlockMTile;
     constexpr uint32_t BLOCK_N = kBlockNTile;     // 256 or 512
-    constexpr uint32_t BLOCK_K = kBlockKTile;     // 64 or 128
+    constexpr uint32_t BLOCK_K = kBlockKTile;
+    constexpr bool kLLGemm = BLOCK_M <= 48;
     constexpr uint32_t L1_SHAPE_N = 2 * kIntermediateHidden;
     constexpr uint32_t L1_SHAPE_K = kHidden;
     constexpr uint32_t L2_SHAPE_N = kHidden;
@@ -359,11 +376,16 @@ void mega_moe_fp8_kernel_unified(
                              : (kL2TailOverlap == 256));
     // The short L1 tiles use the same N fragments as the full tile. All
     // launch waves must compute because the tails change the barrier count.
-    constexpr bool kL1ShortRows = !kIsInt8 && BLOCK_M == 128 && BLOCK_K == 64 &&
+    constexpr bool kL1FullW12 = BLOCK_K == 64 &&
         kL1BlockN == 768 && kNumMathWarps == 12 && kNumTotalWarps == kNumMathWarps &&
         !kL1Mixed && !kL1HasTail;
-    static_assert(!kAdjacentGateUp || kL1ShortRows,
-                  "Same-lane gate/up requires the full-width FP8 HT L1 layout");
+    constexpr bool kL1ShortRows = !kIsInt8 && BLOCK_M == 128 && kL1FullW12;
+    static_assert(!kAdjacentGateUp || (!kIsInt8 &&
+        ((kLLGemm && kL1PipeStage < 8) ||
+         ((BLOCK_M == 64 || BLOCK_M == 128) &&
+          ht_l1_has_gate_up_pairs(L1_SHAPE_N, kL1BlockN, kNumMathWarps,
+                                  kL1TailAllWarps, kL1WideTilesArg)))),
+        "Same-lane FP8 L1 needs complete gate/up fragment pairs in every math wave");
     constexpr bool kFixedNarrowL2 = kFixedScale && BLOCK_M == 128 && BLOCK_K == 64 &&
         BLOCK_N == 512 && kNumMathWarpsL2 == 8 && L2_SHAPE_N % BLOCK_N == 0;
     constexpr bool kL2ShortRows = !kIsInt8 && (kUseL2W12X || kFixedNarrowL2) &&
@@ -383,11 +405,8 @@ void mega_moe_fp8_kernel_unified(
     // inside the GEMM) and the group-wise L2 GEMM -- no scratch roundtrip.
     // LL instantiations (BM<=48) use the channelwise/groupwise GEMM family
     // selected by kLLGemm; HT instantiations use gemm_ht_tile.
-    constexpr bool kLLGemm = (BLOCK_M <= 48);
-    static_assert(kLLGemm ||
-                  (BLOCK_M % 16 == 0 && BLOCK_M >= 64 && BLOCK_K == 64) ||
-                  (BLOCK_M == 64 && BLOCK_K == 128),
-                  "unified HT requires BM%16==0>=64/BK=64 or BM=64/BK=128");
+    static_assert(kLLGemm || (BLOCK_M % 16 == 0 && BLOCK_M >= 64 && BLOCK_K == 64),
+                  "unified HT requires BM divisible by 16, BM >= 64 and BK=64");
     static_assert(!kLLGemm || (BLOCK_N == 256 && BLOCK_K == 64),
                   "unified LL requires BN=256/BK=64");
     // HT group-quant granularity equals one fused-GEMM call's output width:
@@ -1461,7 +1480,7 @@ void mega_moe_fp8_kernel_unified(
             const float* matrixA_scale = slices.l1_sf_buffer.get_data_buffer<float>(l1_m_idx);
 
             if constexpr (kLLGemm) {
-                // ---- LL GEMM: channelwise tile over raw 3D weights ----
+                // ---- LL GEMM: channelwise tile over Marlin-permuted weights ----
                 constexpr uint32_t kLdElementsPerBlockL1 =
                     (128 / 8) * kWarpSizeLocal * kNumMathWarps *
                     (BLOCK_N / (kNumMathWarps * 16));
@@ -1499,7 +1518,7 @@ void mega_moe_fp8_kernel_unified(
                     } else {
                         gemm_channelwise_tile_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                                BLOCK_M, BLOCK_N, BLOCK_K,
-                                               16, kNumMathWarps, kL1PipeStage, kIsInt8>(
+                                               16, kNumMathWarps, kL1PipeStage, kIsInt8, kAdjacentGateUp>(
                             matrixA, matrixB, matrixA_scale, matrixB_scale,
                             0, valid_m,
                             scheduler.get_num_tokens(expert_idx),
@@ -1574,24 +1593,6 @@ void mega_moe_fp8_kernel_unified(
                             smem_math_amax, a_lds_ht,
                             &smem_bar_count, &smem_bar_sense,
                             activation_clamp, fast_math);
-                    } else if constexpr (BLOCK_M == 64 && BLOCK_K == 128) {
-                        // BM64/BK128 fused path: same SwiGLU + group-wise quant
-                        // epilogue; 4 math warps each produce 32 of the call's 128
-                        // output columns (one quant group per call).
-                        gemm_ht_tile_bm64_bk128_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
-                                 BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarps, kIsInt8, true, kAStagesHT>(
-                            matrixA, l1_weights, expert_b_base_l1,
-                            matrixA_scale, matrixB_scale,
-                            0, n_blk, valid_m,
-                            scheduler.get_num_tokens(expert_idx),
-                            math_warp_offset,
-                            slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
-                            slices.l2_sf_buffer.get_data_buffer<float>(0),
-                            m_idx, kL1Groups, kIntermediateHidden,
-                            smem_math_amax, a_lds_ht,
-                            &smem_bar_count, &smem_bar_sense,
-                            activation_clamp, fast_math);
                     } else {
                         // BK64 family: BM128 (and BM64-V2, 4 M-subtiles).
                         if constexpr (kL1Mixed) {
@@ -1600,7 +1601,8 @@ void mega_moe_fp8_kernel_unified(
                                 // tile_n = n_blk gives columns n_blk*768.
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kL1BlockN, BLOCK_K,
-                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize, false, kRegOptTileKernel>(
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                         false, kRegOptTileKernel, false, kAdjacentGateUp>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -1619,7 +1621,8 @@ void mega_moe_fp8_kernel_unified(
                                 // trailing columns without an absolute offset.
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kNarrowL1BlockN, BLOCK_K,
-                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize, true, kRegOptTileKernel>(
+                                         8, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                         true, kRegOptTileKernel, false, kAdjacentGateUp>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -1645,7 +1648,8 @@ void mega_moe_fp8_kernel_unified(
                                          (kL1TailAllWarps
                                               ? static_cast<int>(kNumMathWarps)
                                               : 8),
-                                         kIsInt8, true, kAStagesHT, kHTGroupSize, false, kRegOptTileKernel>(
+                                         kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                         false, kRegOptTileKernel, false, kAdjacentGateUp>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, kL1TailTileN, valid_m,
@@ -1660,7 +1664,8 @@ void mega_moe_fp8_kernel_unified(
                             } else {
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          BLOCK_M, kL1BlockN, BLOCK_K,
-                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize, false, kRegOptTileKernel>(
+                                         kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                         false, kRegOptTileKernel, false, kAdjacentGateUp>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -2109,21 +2114,6 @@ void mega_moe_fp8_kernel_unified(
                             l2_scheduler.get_num_tokens(expert_idx),
                             math_warp_offset,
                             256,
-                            a_lds_ht,
-                            &smem_bar_count, &smem_bar_sense);
-                    } else if constexpr (BLOCK_M == 64 && BLOCK_K == 128) {
-                        // BM64/BK128 group-wise L2: with GS=128 every K-tile is a
-                        // group boundary (rescale per tile).
-                        gemm_ht_tile_bm64_bk128_groupwise<L2_SHAPE_N, L2_SHAPE_K,
-                                 kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
-                                 kNumMathWarpsL2, kIsInt8, true, kAStagesHT>(
-                            matrixA, l2_weights, expert_b_base_l2,
-                            matrixA_scale, matrixB_scale,
-                            0, n_blk, valid_m, l2_output,
-                            l2_scheduler.get_num_tokens(expert_idx),
-                            math_warp_offset,
-                            L2_SHAPE_N,
-                            smem_l2_scale,
                             a_lds_ht,
                             &smem_bar_count, &smem_bar_sense);
                     } else if constexpr (kUseL2W12X || kFixedNarrowL2) {
