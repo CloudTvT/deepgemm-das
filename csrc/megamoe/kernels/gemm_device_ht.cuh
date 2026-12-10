@@ -2320,7 +2320,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr bool kUse3BufB = !kRegOptTile && kMSubtiles >= 4 && kMSubtiles <= 8 && kNFragments <= 4;
     constexpr int kBPrefetchStep = kMSubtiles == 8 ? 2 : 1;
     static_assert(!kPairA128 || (!kIsInt8 && kUse3BufB && kAllWaveBarrier &&
-        BLOCK_M == 128 && kAStages == 4 &&
+        (BLOCK_M == 128 || (kFullRowMode && BLOCK_M >= 64 && BLOCK_M < 128)) &&
+        kAStages == 4 &&
         ((BLOCK_N == 768 && NUM_WARPS == 12) ||
          (kFixedScale && BLOCK_N == 512 && NUM_WARPS == 8)) &&
         kNFragments == 4 && kNumALoadsPerWarp == 1 && K_IN_ITERS == 6 && k_tiles % 6 == 0));
@@ -2641,14 +2642,16 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
 
     #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH)                        \
         do {                                                                    \
-            wait_lgkmcnt_raw_ht<((M) < 7) ? 1 : 0>();                           \
-            MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_CUR);                           \
-            if constexpr ((M) + 2 < 8) {                                        \
-                READ_A_K128_HT(a_pair_lane, (M) + 2, ((M) + 2) % kASlots);      \
-            }                                                                   \
-            if constexpr ((PREFETCH) && ((M) % 2 == 0)) {                       \
-                LOAD_B_FRAG_GW_HT((M) / 2, B_NXT);                                 \
-            }                                                                   \
+            wait_lgkmcnt_raw_ht<((M) + 1 < kMSubtiles) ? 1 : 0>();                \
+            MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_CUR);                          \
+            if constexpr ((M) + 2 < kMSubtiles) {                                 \
+                READ_A_K128_HT(a_pair_lane, (M) + 2, ((M) + 2) % kASlots);        \
+            }                                                                     \
+            constexpr int fragment = ((M) * kNFragments + kMSubtiles - 1) / kMSubtiles;\
+            if constexpr ((PREFETCH) && fragment < kNFragments &&                 \
+                          fragment * kMSubtiles / kNFragments == (M)) {           \
+                LOAD_B_FRAG_GW_HT(fragment, B_NXT);                               \
+            }                                                                     \
         } while (0)
 
     #define COMPUTE_TILE_A128_HT(KT, B_CUR, B_NXT, PREFETCH)                    \
@@ -2663,10 +2666,14 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             COMPUTE_M_A128_HT(1, B_CUR, B_NXT, PREFETCH);                       \
             COMPUTE_M_A128_HT(2, B_CUR, B_NXT, PREFETCH);                       \
             COMPUTE_M_A128_HT(3, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(4, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(5, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(6, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(7, B_CUR, B_NXT, PREFETCH);                       \
+            if constexpr (kMSubtiles > 4)                                         \
+                COMPUTE_M_A128_HT(4, B_CUR, B_NXT, PREFETCH);                     \
+            if constexpr (kMSubtiles > 5)                                         \
+                COMPUTE_M_A128_HT(5, B_CUR, B_NXT, PREFETCH);                     \
+            if constexpr (kMSubtiles > 6)                                         \
+                COMPUTE_M_A128_HT(6, B_CUR, B_NXT, PREFETCH);                     \
+            if constexpr (kMSubtiles > 7)                                         \
+                COMPUTE_M_A128_HT(7, B_CUR, B_NXT, PREFETCH);                     \
         } while (0)
 
     #define COMPUTE_K_PAIR_A128_HT(KT, B_CUR, B_ODD, B_NXT, PREFETCH, GROUP_BOUNDARY, G_IDX)           \

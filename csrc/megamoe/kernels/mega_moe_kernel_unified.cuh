@@ -2213,7 +2213,10 @@ void mega_moe_fp8_kernel_unified(
                                          kALdsCap, kUseInt8Combine,
                                          decltype(n_tag)::value == 768,
                                          kL2PairA128 && (decltype(n_tag)::value == 768 || kFixedNarrowL2) &&
-                                         decltype(row_tag)::value == 128, kFixedScale, kFullRowScale, kFp8Return>(
+                                         (decltype(row_tag)::value == 128 ||
+                                          (kFp8Return && decltype(n_tag)::value == 768 &&
+                                           decltype(row_tag)::value >= 64)),
+                                         kFixedScale, kFullRowScale, kFp8Return>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
