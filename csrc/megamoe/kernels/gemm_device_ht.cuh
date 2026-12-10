@@ -898,7 +898,8 @@ template <int32_t N, int K,
           bool kAllWaveBarrier = false, int kAStagesArg = 3,
           int kGroupSizeArg = 0, bool kAbsNColBaseArg = false,
           bool kRegOptArg = false, bool kPairA128 = false,
-          bool kAdjacentGateUp = false, bool kFixedScale = false>
+          bool kAdjacentGateUp = false, bool kFixedScale = false,
+          int kMinValidRows = 0, bool kStageFullRow = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -1566,13 +1567,15 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // [warp_id*kNFragments*8, warp_id*kNFragments*8 + kNFragments*8).
     // =========================================================================
     constexpr int kOutPerWarp = kNFragments * 8;
-    if constexpr (kFixedScale) {
+    if constexpr (kFixedScale || kStageFullRow) {
+        static_assert(!(kFixedScale && kStageFullRow));
         static_assert(kAdjacentGateUp && !kIsInt8 && !kNonUniformFrags &&
                       BLOCK_N == 768 && NUM_WARPS == 12 && kNFragments == 4);
 #if defined(__gfx938__) && !defined(DG_MEGA_L1_NOQUANT)
         // Fold the launch quantization unit into the up weight scales, then
         // emit FP8 straight from SwiGLU without a BF16 or row-amax round trip.
-        const float inverse_unit = __frcp_rn(ht_fixed_activation_scale(activation_clamp));
+        const float inverse_unit = kFixedScale
+            ? __frcp_rn(ht_fixed_activation_scale(activation_clamp)) : 1.0f;
         const float up_limit = activation_clamp * inverse_unit;
         const bool fast_math_u = __builtin_amdgcn_readfirstlane(static_cast<int>(fast_math)) != 0;
         asm volatile("" : "+s"(l2_token_out), "+s"(matrixA_scale), "+s"(matrixB_scale));
@@ -1583,7 +1586,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         for (int m = 0; m < kMSubtiles; ++m) {
             const int local_row = m * kMmacRows + lane_row;
             const int row = m_block_start + local_row;
-            row_ok[m] = local_row < valid_m_u && row < M;
+            row_ok[m] = (kStageFullRow && (m + 1) * kMmacRows <= kMinValidRows) ||
+                        (local_row < valid_m_u && row < M);
             row_scale[m] = row_ok[m] ? matrixA_scale[row] : 0.0f;
         }
 
@@ -1600,7 +1604,8 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
 
             #pragma unroll
             for (int m = 0; m < kMSubtiles; ++m) {
-                if (m * kMmacRows >= valid_m_u) break;
+                if ((!kStageFullRow || m * kMmacRows >= kMinValidRows) &&
+                    m * kMmacRows >= valid_m_u) break;
                 const FloatPair rs{row_scale[m], row_scale[m]};
                 float g[4], u[4], silu[4];
                 #pragma unroll
@@ -1631,21 +1636,33 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                     for (int i = 0; i < kMmacVgprs; ++i)
                         silu[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
                 }
-                const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(
-                    quant_clamp<false>(silu[0], 448.0f), quant_clamp<false>(silu[1], 448.0f), 0u, false);
-                const uint32_t bytes = __builtin_hcu_cvt_pk_fp8_f32(
-                    quant_clamp<false>(silu[2], 448.0f), quant_clamp<false>(silu[3], 448.0f), lo, true);
-                if (row_ok[m]) {
-                    const int row = m_idx + m * kMmacRows + lane_row;
-                    const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
-                        static_cast<uint64_t>(row) * ih + n_block_start / 2 + warp_id * kOutPerWarp + p * 16;
-                    vec4_u32 packed;
-                    packed[0] = bytes;
-                    packed[1] = __shfl(bytes, lane_id + 16);
-                    packed[2] = __shfl(bytes, lane_id + 32);
-                    packed[3] = __shfl(bytes, lane_id + 48);
-                    if (lane_id < 16)
-                        asm volatile("global_store_dwordx4 %0, %1, off" :: "v"(address), "v"(packed));
+                if constexpr (kStageFullRow) {
+                    if (row_ok[m]) {
+                        const int row = m_idx + m * kMmacRows + lane_row;
+                        const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
+                            2ull * (static_cast<uint64_t>(row) * ih + n_block_start / 2 +
+                                    warp_id * kOutPerWarp + p * 16 + lane_group * 4);
+                        const uint64_t packed = pack_bf16x4_ht(silu[0], silu[1], silu[2], silu[3]);
+                        asm volatile("global_store_dwordx2 %0, %1, off"
+                                     :: "v"(address), "v"(packed));
+                    }
+                } else {
+                    const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(
+                        quant_clamp<false>(silu[0], 448.0f), quant_clamp<false>(silu[1], 448.0f), 0u, false);
+                    const uint32_t bytes = __builtin_hcu_cvt_pk_fp8_f32(
+                        quant_clamp<false>(silu[2], 448.0f), quant_clamp<false>(silu[3], 448.0f), lo, true);
+                    if (row_ok[m]) {
+                        const int row = m_idx + m * kMmacRows + lane_row;
+                        const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
+                            static_cast<uint64_t>(row) * ih + n_block_start / 2 + warp_id * kOutPerWarp + p * 16;
+                        vec4_u32 packed;
+                        packed[0] = bytes;
+                        packed[1] = __shfl(bytes, lane_id + 16);
+                        packed[2] = __shfl(bytes, lane_id + 32);
+                        packed[3] = __shfl(bytes, lane_id + 48);
+                        if (lane_id < 16)
+                            asm volatile("global_store_dwordx4 %0, %1, off" :: "v"(address), "v"(packed));
+                    }
                 }
             }
         }
@@ -1709,6 +1726,13 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     // while making them opaque so SCEV cannot pre-form the row table.
     asm volatile("" : "+s"(l2_token_out), "+s"(l2_sf), "+s"(matrixA_scale),
                       "+s"(matrixB_scale));
+    // Compact-row dispatch guarantees a fully populated prefix.
+    static_assert(kMinValidRows >= 0 && kMinValidRows <= BLOCK_M);
+    const auto empty_subtile = [&](int m_loop) {
+        const int first_row = m_loop * kMmacRows;
+        return m_loop >= kMSubtiles ||
+               (first_row >= kMinValidRows && first_row >= valid_m_u);
+    };
     #pragma unroll
     for (int mh = 0; mh < (kMSubtiles + kMHalf - 1) / kMHalf; ++mh) {
     // Phase 1: dequant + SwiGLU -> packed BF16 silu values in regs.
@@ -1725,14 +1749,15 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
-        if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) {
+        if (empty_subtile(m_loop)) {
             row_scale_cache[m_loc] = 0.0f;
             row_ok_cache[m_loc] = false;
             continue;
         }
         const int row_local = m_loop * kMmacRows + lane_row;
         const int row = m_block_start + row_local;
-        const bool row_ok = (row_local < valid_m) && (row < M);
+        const bool row_ok = (m_loop + 1) * kMmacRows <= kMinValidRows ||
+                            ((row_local < valid_m) && (row < M));
         row_ok_cache[m_loc] = row_ok;
         row_scale_cache[m_loc] = row_ok ? matrixA_scale[row] : 0.0f;
     }
@@ -1751,7 +1776,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             #pragma unroll
             for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
                 const int m_loop = mh * kMHalf + m_loc;
-                if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
+                if (empty_subtile(m_loop)) break;
                 const float row_scale = row_scale_cache[m_loc];
                 float g4[kMmacVgprs], u4[kMmacVgprs];
                 if constexpr (!kIsInt8 && BLOCK_N == 768 && NUM_WARPS == 12) {
@@ -1832,7 +1857,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
             #pragma unroll
             for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
                 const int m_loop = mh * kMHalf + m_loc;
-                if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
+                if (empty_subtile(m_loop)) break;
                 const float row_scale = row_scale_cache[m_loc];
                 #pragma unroll
                 for (int n_frag = half * kFragHalf;
@@ -1862,7 +1887,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
-        if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
+        if (empty_subtile(m_loop)) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const bool row_ok = row_ok_cache[m_loc];
         float p = row_ok ? part[m_loc] : 0.0f;
@@ -1929,7 +1954,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     #pragma unroll
     for (int m_loc = 0; m_loc < kMHalf; ++m_loc) {
         const int m_loop = mh * kMHalf + m_loc;
-        if (m_loop >= kMSubtiles || m_loop * kMmacRows >= valid_m_u) break;
+        if (empty_subtile(m_loop)) break;
         const int row_local = m_loop * kMmacRows + lane_row;
         const bool row_ok = row_ok_cache[m_loc];
         float scale = 0.0f;
@@ -2123,7 +2148,8 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           bool kRegOptArg = false, bool kDirectScatter = false,
           int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K,
           bool kInt8Combine = false, bool kPackedScale = false, bool kPairA128 = false,
-          bool kFixedScale = false>
+          bool kFixedScale = false, bool kFullRowMode = false,
+          bool kFp8Return = false>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2149,6 +2175,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     constexpr int kMmacCols = 16;
     constexpr int kMmacVgprs = 4;
     static_assert(!kPackedScale || !kIsInt8);
+    static_assert(!kFp8Return || (kFullRowMode && kDirectScatter && kInt8Combine && !kIsInt8));
     static_assert(!kFixedScale || (!kIsInt8 && kDirectScatter && kInt8Combine));
     using FloatPair = vec<float, 2>;
     static_assert(BLOCK_M % kMmacRows == 0 && BLOCK_N % (NUM_WARPS * kMmacCols) == 0 &&
@@ -2461,7 +2488,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     DS_READ_A_M16_FROM_LDS_HT(a_stage_base_c, m_loop + 2,      \
                                               a_regs_l[(m_loop + 2) % kASlots]); \
                 }                                                              \
-                if (!kFixedScale && (GW_BOUNDARY)) { RESCALE_GW_M(m_loop, gw_rg[m_loop]); }      \
+                if (!kFixedScale && !kFullRowMode && (GW_BOUNDARY)) { RESCALE_GW_M(m_loop, gw_rg[m_loop]); }      \
                 _Pragma("unroll")                                              \
                 for (int n_frag = 0; n_frag < kNFragments; ++n_frag) {         \
                     const BOperandHT& b_reg = B_SEL(n_frag);                   \
@@ -2483,7 +2510,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     #define COMPUTE_TILE_GW_HT(KT, B_SEL, GW_BOUNDARY, G_IDX)                  \
         do {                                                                   \
             if constexpr (kMSubtiles <= 8) {                                   \
-                if (!kFixedScale && (GW_BOUNDARY)) {                                             \
+                if (!kFixedScale && !kFullRowMode && (GW_BOUNDARY)) {                                             \
                     float gw_rg[kMSubtiles];                                   \
                     _Pragma("unroll")                                          \
                     for (int m = 0; m < kMSubtiles; ++m) {                     \
@@ -2514,7 +2541,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                 COMPUTE_M_GW_HT(7, B_SEL);                                     \
             } else {                                                           \
                 float gw_rg[kMSubtiles];                                       \
-                if (!kFixedScale && (GW_BOUNDARY)) {                                             \
+                if (!kFixedScale && !kFullRowMode && (GW_BOUNDARY)) {                                             \
                     _Pragma("unroll")                                          \
                     for (int m = 0; m < kMSubtiles; ++m) {                     \
                         gw_rg[m] = SMEM_SCALE_ROW(m)[G_IDX];                   \
@@ -2549,7 +2576,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                 a_lds_read_base_lane + (((KT) % kAStages) * kAStageBytes);     \
             const int s_k_off = ((KT) + 2) * b_stride_bytes;                   \
             AOperandHT a_regs[kASlots];                                        \
-            if (!kFixedScale && (GW_BOUNDARY)) {                                                 \
+            if (!kFixedScale && !kFullRowMode && (GW_BOUNDARY)) {                                                 \
                 float gw_rg[kMSubtiles];                                       \
                 _Pragma("unroll")                                              \
                 for (int m = 0; m < kMSubtiles; ++m) {                         \
@@ -2647,7 +2674,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             /* Publish A for both halves, leaving the odd B in flight. */       \
             wait_vmcnt_all_barrier_ht<kNFragments>();                           \
             if constexpr (PREFETCH) LOAD_A_K128_HT((KT) + 2);                   \
-            if (!kFixedScale && (GROUP_BOUNDARY)) {                                               \
+            if (!kFixedScale && !kFullRowMode && (GROUP_BOUNDARY)) {                                               \
                 RESCALE_GW(G_IDX);                                              \
                 wait_lgkmcnt_zero_ht();                                         \
             }                                                                   \
@@ -2918,6 +2945,9 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                 const int lds_row = sub * kMmacRows + lane_row;
                 if (m_loop < kMSubtiles &&
                     (full_block_valid || m_loop * kMmacRows + lane_row < valid_rows)) {
+                    constexpr bool kPackedDynamicQuant =
+                        !kIsInt8 && !kFixedScale && BLOCK_M == 128 && kPackedScale;
+                    FloatPair scaled[kNFragments][2];
                     float inv_u;
                     if constexpr (kFixedScale) {
                         // Normalize signed INT8 return to 1/64 of the L1 activation unit.
@@ -2927,17 +2957,29 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         float amax = 0.0f;
                         #pragma unroll
                         for (int f = 0; f < kNFragments; ++f) {
-                            #pragma unroll
-                            for (int i = 0; i < kMmacVgprs; ++i) {
-                                const float u = MmaT::to_float(acc[m_loop][f][i]) *
-                                                col_scale[f][i];
-                                amax = fmaxf(amax, fabsf(u));
+                            if constexpr (kPackedDynamicQuant) {
+                                #pragma unroll
+                                for (int p = 0; p < 2; ++p) {
+                                    const int i = p * 2;
+                                    FloatPair values{acc[m_loop][f][i], acc[m_loop][f][i + 1]};
+                                    const FloatPair weights{col_scale[f][i], col_scale[f][i + 1]};
+                                    asm("v_pk_mul_f32 %0, %0, %1" : "+&v"(values) : "v"(weights));
+                                    scaled[f][p] = values;
+                                    amax = fmaxf(amax, fmaxf(fabsf(values[0]), fabsf(values[1])));
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int i = 0; i < kMmacVgprs; ++i) {
+                                    const float u = MmaT::to_float(acc[m_loop][f][i]) *
+                                                    col_scale[f][i];
+                                    amax = fmaxf(amax, fabsf(u));
+                                }
                             }
                         }
                         // Reduce row amax across the 4 lane_groups holding this row's 64 cols.
                         amax = fmaxf(amax, __shfl_xor(amax, 16, 64));
                         amax = fmaxf(amax, __shfl_xor(amax, 32, 64));
-                        constexpr float qmax = 127.0f;
+                        constexpr float qmax = kFp8Return ? 448.0f : 127.0f;
                         const float scale = amax * fabsf(row_scale) * (1.0f / qmax);
                         inv_u = (amax > 0.0f && row_scale != 0.0f)
                             ? ((row_scale >= 0.0f ? qmax : -qmax) * __frcp_rn(amax))
@@ -2952,7 +2994,35 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         const int local_col = warp_id * 64 + f * kMmacCols +
                                               lane_group * kMmacVgprs;
                         uint32_t pk;
-                        if constexpr (!kIsInt8 && (kFixedScale ||
+                        if constexpr (kFp8Return) {
+                            float q[4];
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const float v = kPackedDynamicQuant
+                                    ? scaled[f][i / 2][i % 2]
+                                    : MmaT::to_float(acc[m_loop][f][i]) * col_scale[f][i];
+                                q[i] = quant_clamp<false>(v * inv_u, 448.0f);
+                            }
+                            const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(q[0], q[1], 0u, false);
+                            pk = __builtin_hcu_cvt_pk_fp8_f32(q[2], q[3], lo, true);
+                        } else if constexpr (kPackedDynamicQuant) {
+                            FloatPair low = scaled[f][0];
+                            FloatPair high = scaled[f][1];
+                            const FloatPair multiplier{inv_u, inv_u};
+                            asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                                "v_pk_mul_f32 %1, %1, %2"
+                                : "+&v"(low), "+&v"(high) : "v"(multiplier));
+                            const auto rounded_byte = [](float value) {
+                                float q = fminf(fmaxf(value, -127.0f), 127.0f);
+                                asm("v_add_f32 %0, %0, %1" : "+v"(q) : "v"(0x1.8p23f));
+                                return __builtin_bit_cast(uint32_t, q);
+                            };
+                            const uint32_t q01 = __builtin_amdgcn_perm(
+                                rounded_byte(low[1]), rounded_byte(low[0]), 0x00000400u);
+                            const uint32_t q23 = __builtin_amdgcn_perm(
+                                rounded_byte(high[1]), rounded_byte(high[0]), 0x00000400u);
+                            pk = __builtin_amdgcn_perm(q23, q01, 0x05040100u);
+                        } else if constexpr (!kIsInt8 && (kFixedScale ||
                                       (N == 5120 && K == 2304 && BLOCK_M == 128))) {
                             // Shift into the FP32 binade with ULP=1. RNE then
                             // puts the signed INT8 bits in the mantissa low byte.

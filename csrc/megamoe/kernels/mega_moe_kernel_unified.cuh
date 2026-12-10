@@ -71,6 +71,7 @@
 #include "gemm_device.cuh"
 #include "gemm_device_ht.cuh"
 #include "activation_device.cuh"
+#include "decode_phased/decode_quant.cuh"
 
 namespace deep_gemm::mega::hcu {
 
@@ -184,7 +185,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kHTGroupSizeArg = 0,
           bool kL1TailAllWarps = false,
           uint32_t kL1WideTilesArg = 0,
-          bool kAdjacentGateUp = false, bool kFixedScale = false>
+          bool kAdjacentGateUp = false, bool kFixedScale = false,
+          bool kFullRowScale = false, bool kFp8Return = false>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -639,8 +641,21 @@ void mega_moe_fp8_kernel_unified(
          (kL2TileNCheck == 512u && kL2WarpsCheck == 8u)) &&
         (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
 
+    static_assert(!kFp8Return || (kFullRowScale && kUseInt8Combine));
     static_assert(!kFixedScale || (kAdjacentGateUp && kL1ShortRows && kL2ShortRows && kUseInt8Combine),
                   "Fixed scale requires the full-width FP8 HT L1 and the INT8 L2 scatter");
+    static_assert(!kFullRowScale || (!kFixedScale && kAdjacentGateUp && kL1ShortRows &&
+                  kL2ShortRows && kUseInt8Combine && kNumL1BlockNs < 63 &&
+                  kIntermediateHidden % 256 == 0),
+                  "Full-row activation quantization requires compatible FP8 HT tiles");
+
+    // Direct scatter does not materialize the BF16 L2 GEMM output. Reuse
+    // that allocation for the L1 BF16 tiles waiting for row quantization.
+    constexpr uint32_t kFullRowStageBlocks = kNumSMs;
+    constexpr uint64_t kFullRowReady = 1ull << 63;
+    static_assert(!kFullRowScale ||
+                  (kFullRowStageBlocks * BLOCK_M * kIntermediateHidden <=
+                   kNumSMs * kHTL2ScratchBlockM * kHidden));
 
     __shared__ __align__(16) hip_bfloat16 smem_silu_result[kSiluResultElems];
     static_assert(kLLGemm || (BLOCK_M >= 256) ||
@@ -1389,6 +1404,8 @@ void mega_moe_fp8_kernel_unified(
             const uint32_t pool_block_idx = broadcast_lane0(
                 scheduler.get_current_pool_block_offset() + m_blk);
             const uint32_t m_idx = broadcast_lane0(pool_block_idx * BLOCK_M);
+            const uint32_t stage_row = kFullRowScale
+                ? (pool_block_idx % kFullRowStageBlocks) * BLOCK_M : 0u;
 
             // Ring-buffer mapping: the L1 staging read uses the physical slot
             // (ring_block_idx * BLOCK_M); L2 writes and metadata keep the full
@@ -1450,6 +1467,19 @@ void mega_moe_fp8_kernel_unified(
                         }
 #endif
                         __builtin_amdgcn_s_sleep(1);
+                    }
+                }
+                if constexpr (kFullRowScale) {
+                    if (pool_block_idx >= kFullRowStageBlocks) {
+                        // All tickets for the preceding owner were issued before
+                        // this owner's M group. The ready bit releases the old
+                        // BF16 slot once those writes and reads have completed.
+                        const auto* previous = workspace.get_l2_arrival_mask_ptr(
+                            pool_block_idx - kFullRowStageBlocks);
+                        while ((__hip_atomic_load(previous, __ATOMIC_ACQUIRE,
+                                                 __HIP_MEMORY_SCOPE_AGENT) & kFullRowReady) == 0) {
+                            __builtin_amdgcn_s_sleep(1);
+                        }
                     }
                 }
             }
@@ -1679,22 +1709,26 @@ void mega_moe_fp8_kernel_unified(
                                     activation_clamp, fast_math);
                             }
                         } else {
-                            auto compute = [&](auto rows_tag) {
+                            auto compute = [&](auto rows_tag, auto min_rows_tag) {
+                                constexpr bool kStageBF16 = kFullRowScale;
                                 gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                          decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
                                          kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          false, kRegOptTileKernel,
                                          kL1PairA128 && (decltype(rows_tag)::value == 128 ||
-                                             (kFixedScale && decltype(rows_tag)::value >= 64)),
-                                         kAdjacentGateUp, kFixedScale>(
+                                             ((kFixedScale || kStageBF16) && decltype(rows_tag)::value >= 64)),
+                                         kAdjacentGateUp, kFixedScale,
+                                         kFixedScale ? 0 : decltype(min_rows_tag)::value, kStageBF16>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
                                     scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset,
-                                    slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                    kStageBF16
+                                        ? slices.l2_output_buffer.get_data_buffer<uint8_t>(0)
+                                        : slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
                                     slices.l2_sf_buffer.get_data_buffer<float>(0),
-                                    m_idx, kL1Groups, kIntermediateHidden,
+                                    kStageBF16 ? stage_row : m_idx, kL1Groups, kIntermediateHidden,
                                     smem_math_amax, a_lds_ht,
                                     &smem_bar_count, &smem_bar_sense,
                                     activation_clamp, fast_math);
@@ -1702,16 +1736,23 @@ void mega_moe_fp8_kernel_unified(
                             // Select the full-width FP8 row tiles before the
                             // generic BM128/BK64 fallback.
                             if constexpr (kL1ShortRows) {
-                                if (valid_m <= 32) compute(std::integral_constant<int, 32>{});
-                                else if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
-                                else if (valid_m <= 96) compute(std::integral_constant<int, 96>{});
-                                else if (valid_m <= 112) compute(std::integral_constant<int, 112>{});
-                                else compute(std::integral_constant<int, 128>{});
+                                if (valid_m <= 32)
+                                    compute(std::integral_constant<int, 32>{}, std::integral_constant<int, 0>{});
+                                else if (valid_m <= 64)
+                                    compute(std::integral_constant<int, 64>{}, std::integral_constant<int, 33>{});
+                                else if (valid_m <= 96)
+                                    compute(std::integral_constant<int, 96>{}, std::integral_constant<int, 65>{});
+                                else if (valid_m <= 112)
+                                    compute(std::integral_constant<int, 112>{}, std::integral_constant<int, 97>{});
+                                else
+                                    compute(std::integral_constant<int, 128>{}, std::integral_constant<int, 113>{});
                             } else if constexpr (BLOCK_M == 128 && BLOCK_K == 64) {
-                                if (valid_m <= 64) compute(std::integral_constant<int, 64>{});
-                                else compute(std::integral_constant<int, BLOCK_M>{});
+                                if (valid_m <= 64)
+                                    compute(std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
+                                else
+                                    compute(std::integral_constant<int, BLOCK_M>{}, std::integral_constant<int, 0>{});
                             } else {
-                                compute(std::integral_constant<int, BLOCK_M>{});
+                                compute(std::integral_constant<int, BLOCK_M>{}, std::integral_constant<int, 0>{});
                             }
                         }
                     }
@@ -1779,14 +1820,46 @@ void mega_moe_fp8_kernel_unified(
             }
 #endif
             if (epilogue_warp_idx == 0 && lane == 0) {
-                __hip_atomic_fetch_or(
-                    reinterpret_cast<uint64_t*>(workspace.get_l2_arrival_mask_ptr(pool_block_idx)),
-                    (1ull << n_blk), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                auto* arrivals = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
+                if constexpr (kFullRowScale) {
+                    constexpr uint64_t kTileMask = kNumL1BlockNs >= 64
+                        ? ~0ull : ((1ull << kNumL1BlockNs) - 1ull);
+                    static_assert(!kFullRowScale || kNumL1BlockNs < 63);
+                    const uint64_t tile_bit = 1ull << n_blk;
+                    const uint64_t previous = __hip_atomic_fetch_or(
+                        arrivals, tile_bit, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    // The scheduler no longer needs the shared ticket within this tile.
+                    smem_tile_id = ((previous | tile_bit) == kTileMask);
+                } else {
+                    __hip_atomic_fetch_or(arrivals, 1ull << n_blk,
+                                          __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
                 if constexpr (kUseRingBuffer) {
                     __hip_atomic_fetch_add(
                         workspace.get_l1_empty_count_ptr(ring_block_idx), 1u,
                         __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
+            }
+            if constexpr (kFullRowScale) {
+                constexpr uint32_t kQuantLanes = 32;
+                static_assert(kNumThreads % kQuantLanes == 0);
+                __syncthreads();
+                if (smem_tile_id != 0) {
+                    decode_pair32::quantize_decode_l1_rows<
+                        kIntermediateHidden, kNumThreads / kQuantLanes, 3, kL2Groups, kQuantLanes>(
+                        slices.l2_output_buffer.get_data_buffer<uint16_t>(0) +
+                            static_cast<uint64_t>(stage_row) * kIntermediateHidden,
+                        slices.l2_token_buffer.get_data_buffer<uint8_t>(m_idx),
+                        slices.l2_sf_buffer.get_data_buffer<float>(0) +
+                            static_cast<uint64_t>(m_idx) * kL2Groups, valid_m);
+                    __threadfence();
+                    __syncthreads();
+                    if (thread_idx == 0) {
+                        __hip_atomic_fetch_or(workspace.get_l2_arrival_mask_ptr(pool_block_idx),
+                                              kFullRowReady, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+                __syncthreads();
             }
         };
         if constexpr (kLLGemm) {
@@ -1929,8 +2002,10 @@ void mega_moe_fp8_kernel_unified(
 #endif
             if (epilogue_warp_idx == 0 && lane == 0) {
                 volatile const uint64_t* vptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
-                const uint64_t expected = (kNumL1BlockNs >= 64) ?
+                constexpr uint64_t tile_mask = (kNumL1BlockNs >= 64) ?
                     ~0ull : ((1ull << kNumL1BlockNs) - 1ull);
+                const uint64_t expected = tile_mask |
+                    (kFullRowScale ? kFullRowReady : 0ull);
 #if DG_HANG_DIAG
                 const auto t0 = clock64();
                 bool printed = false;
@@ -1994,8 +2069,13 @@ void mega_moe_fp8_kernel_unified(
             } else if constexpr (BLOCK_M < 256) {
                 // HT layout: [BLOCK_M x (kL2Groups + 1)] padded table reusing
                 // smem_silu_result storage (+1 stride avoids LDS bank conflicts).
-                if constexpr (!kFixedScale) {
-                    constexpr uint32_t kL2ScaleStrideHT = kL2Groups + 1;
+                constexpr uint32_t kL2ScaleStrideHT = kL2Groups + 1;
+                if constexpr (kFullRowScale) {
+                    const float* scales = slices.l2_sf_buffer.get_data_buffer<float>(0) +
+                                          static_cast<uint64_t>(m_idx) * kL2Groups;
+                    for (uint32_t row = thread_idx; row < valid_m; row += kNumThreads)
+                        smem_l2_scale[row * kL2ScaleStrideHT] = scales[row * kL2Groups];
+                } else if constexpr (!kFixedScale) {
                     const float* sf_row_base =
                         slices.l2_sf_buffer.get_data_buffer<float>(0) +
                         static_cast<int64_t>(m_idx) * kL2Groups;
@@ -2133,7 +2213,7 @@ void mega_moe_fp8_kernel_unified(
                                          kALdsCap, kUseInt8Combine,
                                          decltype(n_tag)::value == 768,
                                          kL2PairA128 && (decltype(n_tag)::value == 768 || kFixedNarrowL2) &&
-                                         decltype(row_tag)::value == 128, kFixedScale>(
+                                         decltype(row_tag)::value == 128, kFixedScale, kFullRowScale, kFp8Return>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
@@ -2659,7 +2739,20 @@ void mega_moe_fp8_kernel_unified(
                         #pragma unroll
                         for (uint32_t w = 0; w < 4; ++w) {
                             const int32_t word = buf[k][w];
-                            if constexpr (kFixedScale) {
+                            if constexpr (kFp8Return) {
+                                using Pair = vec<float, 2>;
+                                const Pair in_lo = __builtin_hcu_cvt_pk_f32_fp8(word, false);
+                                const Pair in_hi = __builtin_hcu_cvt_pk_f32_fp8(word, true);
+                                const Pair scale{eff_s, eff_s};
+                                Pair out_lo{acc[w * 4], acc[w * 4 + 1]};
+                                Pair out_hi{acc[w * 4 + 2], acc[w * 4 + 3]};
+                                asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_lo) : "v"(scale), "v"(in_lo));
+                                asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_hi) : "v"(scale), "v"(in_hi));
+                                acc[w * 4] = out_lo[0];
+                                acc[w * 4 + 1] = out_lo[1];
+                                acc[w * 4 + 2] = out_hi[0];
+                                acc[w * 4 + 3] = out_hi[1];
+                            } else if constexpr (kFixedScale || kFullRowScale) {
                                 float q0, q1, q2, q3;
                                 asm("v_cvt_f32_i32_sdwa %0, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
                                     "v_cvt_f32_i32_sdwa %1, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1\n\t"

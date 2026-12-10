@@ -1262,6 +1262,18 @@ static void fp8_mega_moe_launch(
                 "DG_MEGA_HT_FIXED_SCALE requires same-lane FP8 HT, "
                 "an INT8-scatter-compatible L2 width and a finite positive clamp");
 
+    const char* row_scale_env = std::getenv("DG_MEGA_HT_ROW_SCALE");
+    const bool full_row_scale = row_scale_env != nullptr && std::atoi(row_scale_env) != 0 &&
+        !fixed_scale && use_ht && block_m_ht == 128 && adjacent_gate_up &&
+        ht_fixed_scale_tile && block_n_ht == 768 && DG_MEGAMOE_DBUG == 0 &&
+        intermediate_hidden % 256 == 0 && hidden % 1024 == 0 && hidden <= 8192 &&
+        static_cast<int64_t>(hidden) * kHTL2ScratchBlockM >=
+            static_cast<int64_t>(intermediate_hidden) * block_m_ht &&
+        (hidden % 768 == 0 || hidden % 768 == 512);
+    const char* fp8_return_env = std::getenv("DG_MEGA_HT_FP8_RETURN");
+    const bool fp8_return = full_row_scale && fp8_return_env != nullptr &&
+                            std::atoi(fp8_return_env) != 0;
+
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -1271,6 +1283,8 @@ static void fp8_mega_moe_launch(
         (expert_count_bytes <= ht_static_capacity ? 0 : expert_count_aligned);
 #else
     constexpr bool fixed_scale = false;
+    constexpr bool full_row_scale = false;
+    constexpr bool fp8_return = false;
 #endif
 
 #if !defined(DG_MEGA_SKIP_LL)
@@ -1362,7 +1376,7 @@ static void fp8_mega_moe_launch(
                 "[cfg] rank=%d/%d tokens=%lld max=%lld all=%lld expected=%.1f "
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
-                "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d\n",
+                "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d fp8_return=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1384,7 +1398,8 @@ static void fp8_mega_moe_launch(
                    intermediate_hidden % 384 == 0) ? "w12p"
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
-                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), static_cast<int>(fixed_scale));
+                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), static_cast<int>(fixed_scale),
+                static_cast<int>(full_row_scale), static_cast<int>(fp8_return));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1443,11 +1458,14 @@ static void fp8_mega_moe_launch(
 
     // ---- Launch macros (both families; only the selected family is taken) -
 #if !defined(DG_MEGA_SKIP_HT)
-    #define LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE) \
+    #define LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN) \
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BM, 64, NUM_SMS, NDISP_SMS, \
             NTW, NMATH, 2, 2, BN, IS_INT8, EPR, NR, DG_MEGA_KRING, L1_BN, L2W, \
-            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE> \
+            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN> \
                 <<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+
+    #define LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE) \
+        LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, false)
 
     #define LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES) \
         do { \
@@ -1462,18 +1480,30 @@ static void fp8_mega_moe_launch(
                                    ((BN) == 768 && (L2W) == 12 && ((HIDDEN) % 768 == 0 || (HIDDEN) % 768 == 512)))) { \
                         if (fixed_scale) { \
                             LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true); \
+                                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false); \
                             break; \
+                        } \
+                        if constexpr ((BN) == 768 && (IH) % 256 == 0 && (HIDDEN) >= (IH)) { \
+                            if (full_row_scale) { \
+                                if (fp8_return) { \
+                                    LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true); \
+                                } else { \
+                                    LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true); \
+                                } \
+                                break; \
+                            } \
                         } \
                     } \
                     LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false); \
+                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, false); \
                     break; \
                 } \
             } \
             TORCH_CHECK(!adjacent_gate_up, "Selected HT L1 tile splits a same-lane gate/up pair"); \
             LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, false, false); \
+                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, false, false, false); \
         } while (0)
 
     // BM64 V2 (BK=64): runs the BM128-proven GEMM pipeline on a 64-row
