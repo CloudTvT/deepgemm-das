@@ -168,7 +168,7 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kHTGroupSizeArg = 0,
           bool kL1TailAllWarps = false,
           uint32_t kL1WideTilesArg = 0,
-          bool kAdjacentGateUp = false>
+          bool kAdjacentGateUp = false, bool kFixedScale = false>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -364,7 +364,10 @@ void mega_moe_fp8_kernel_unified(
         !kL1Mixed && !kL1HasTail;
     static_assert(!kAdjacentGateUp || kL1ShortRows,
                   "Same-lane gate/up requires the full-width FP8 HT L1 layout");
-    constexpr bool kL2ShortRows = !kIsInt8 && kUseL2W12X && kNumTotalWarps == 12;
+    constexpr bool kFixedNarrowL2 = kFixedScale && BLOCK_M == 128 && BLOCK_K == 64 &&
+        BLOCK_N == 512 && kNumMathWarpsL2 == 8 && L2_SHAPE_N % BLOCK_N == 0;
+    constexpr bool kL2ShortRows = !kIsInt8 && (kUseL2W12X || kFixedNarrowL2) &&
+        kNumTotalWarps == 12;
     constexpr uint32_t kNumL2WideTiles = kUseL2W12X ? (L2_SHAPE_N / kL2WideN) : 0;
     constexpr uint32_t kL2TailN =
         L2_SHAPE_N - kNumL2WideTiles * kL2WideN;  // 512 (V4.1) or 0 (exact)
@@ -584,9 +587,8 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kAPairBytes = 6u * BLOCK_M * BLOCK_K;
     // Reserve alignment space for the static objects, plus the full dynamic
     // expert table when it cannot alias the L1/L2 epilogue scratch.
-    constexpr uint32_t kExpertCounterBytes = kNumRanks && kNumExpertsPerRank
-        ? kNumRanks * kNumExpertsPerRank * sizeof(uint32_t)
-        : MEGA_MAX_RANKS * kMaxExpertsPerRank * sizeof(uint32_t);
+    constexpr uint32_t kExpertCounterBytes = (kNumRanks ? kNumRanks : MEGA_MAX_RANKS) *
+        (kNumExpertsPerRank ? kNumExpertsPerRank : kMaxExpertsPerRank) * sizeof(uint32_t);
     constexpr uint32_t kDynamicCounterBytes =
         kExpertCounterBytes <= kIntermediateHidden * 4u ? 0u :
         ((kExpertCounterBytes + 255u) & ~255u);
@@ -617,6 +619,9 @@ void mega_moe_fp8_kernel_unified(
         ((kL2TileNCheck == 768u && kL2WarpsCheck == 12u) ||
          (kL2TileNCheck == 512u && kL2WarpsCheck == 8u)) &&
         (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
+
+    static_assert(!kFixedScale || (kAdjacentGateUp && kL1ShortRows && kL2ShortRows && kUseInt8Combine),
+                  "Fixed scale requires the full-width FP8 HT L1 and the INT8 L2 scatter");
 
     __shared__ __align__(16) hip_bfloat16 smem_silu_result[kSiluResultElems];
     static_assert(kLLGemm || (BLOCK_M >= 256) ||
@@ -1674,8 +1679,9 @@ void mega_moe_fp8_kernel_unified(
                                          decltype(rows_tag)::value, kL1BlockN, BLOCK_K,
                                          kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          false, kRegOptTileKernel,
-                                         kL1PairA128 && decltype(rows_tag)::value == 128,
-                                         kAdjacentGateUp>(
+                                         kL1PairA128 && (decltype(rows_tag)::value == 128 ||
+                                             (kFixedScale && decltype(rows_tag)::value >= 64)),
+                                         kAdjacentGateUp, kFixedScale>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
@@ -1983,21 +1989,23 @@ void mega_moe_fp8_kernel_unified(
             } else if constexpr (BLOCK_M < 256) {
                 // HT layout: [BLOCK_M x (kL2Groups + 1)] padded table reusing
                 // smem_silu_result storage (+1 stride avoids LDS bank conflicts).
-                constexpr uint32_t kL2ScaleStrideHT = kL2Groups + 1;
-                const float* sf_row_base =
-                    slices.l2_sf_buffer.get_data_buffer<float>(0) +
-                    static_cast<int64_t>(m_idx) * kL2Groups;
-                for (uint32_t i = thread_idx; i < BLOCK_M * kL2Groups;
-                     i += kNumThreads) {
-                    const uint32_t row = i / kL2Groups;
-                    const uint32_t g = i % kL2Groups;
-                    float v = 1.0f;
-                    if (row < valid_m) {
-                        const float* srow = sf_row_base + row * kL2Groups;
-                        v = (g == 0) ? srow[kL2Groups - 1]
-                                     : srow[g - 1] * __frcp_rn(srow[g]);
+                if constexpr (!kFixedScale) {
+                    constexpr uint32_t kL2ScaleStrideHT = kL2Groups + 1;
+                    const float* sf_row_base =
+                        slices.l2_sf_buffer.get_data_buffer<float>(0) +
+                        static_cast<int64_t>(m_idx) * kL2Groups;
+                    for (uint32_t i = thread_idx; i < BLOCK_M * kL2Groups;
+                         i += kNumThreads) {
+                        const uint32_t row = i / kL2Groups;
+                        const uint32_t g = i % kL2Groups;
+                        float v = 1.0f;
+                        if (row < valid_m) {
+                            const float* srow = sf_row_base + row * kL2Groups;
+                            v = (g == 0) ? srow[kL2Groups - 1]
+                                         : srow[g - 1] * __frcp_rn(srow[g]);
+                        }
+                        smem_l2_scale[row * kL2ScaleStrideHT + g] = v;
                     }
-                    smem_l2_scale[row * kL2ScaleStrideHT + g] = v;
                 }
                 // Pre-cache destination row pointers for l2_scatter_rows before
                 // the existing barrier (zero extra barriers).
@@ -2118,7 +2126,7 @@ void mega_moe_fp8_kernel_unified(
                             smem_l2_scale,
                             a_lds_ht,
                             &smem_bar_count, &smem_bar_sense);
-                    } else if constexpr (kUseL2W12X) {
+                    } else if constexpr (kUseL2W12X || kFixedNarrowL2) {
                         // L2-W12X: 768-wide tiles with 12 math warps, plus the
                         // single 512-wide tail tile on the proven 8-warp layout.
                         // Dynamic BM64-V2 short-tile fast path when valid_m <= 64.
@@ -2134,8 +2142,8 @@ void mega_moe_fp8_kernel_unified(
                                          kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
                                          kALdsCap, kUseInt8Combine,
                                          decltype(n_tag)::value == 768,
-                                         kL2PairA128 && decltype(n_tag)::value == 768 &&
-                                         decltype(row_tag)::value == 128>(
+                                         kL2PairA128 && (decltype(n_tag)::value == 768 || kFixedNarrowL2) &&
+                                         decltype(row_tag)::value == 128, kFixedScale>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
@@ -2150,7 +2158,10 @@ void mega_moe_fp8_kernel_unified(
                                     compute_short_l2(std::integral_constant<int, 112>{}, n_tag, waves_tag);
                                 else compute_short_l2(std::integral_constant<int, 128>{}, n_tag, waves_tag);
                             };
-                            if (l2_wide_tile)
+                            if constexpr (kFixedNarrowL2) {
+                                dispatch_short_l2(std::integral_constant<int, 512>{},
+                                                  std::integral_constant<int, 8>{});
+                            } else if (l2_wide_tile)
                                 dispatch_short_l2(std::integral_constant<int, 768>{},
                                                   std::integral_constant<int, 12>{});
                             else
@@ -2252,11 +2263,14 @@ void mega_moe_fp8_kernel_unified(
                         ? (valid_m <= 32 ? 2 : valid_m <= 64 ? 4 : valid_m <= 96 ? 6 :
                            valid_m <= 112 ? 7 : 8)
                         : ((kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16));
+                    const bool pair_l2 = kFixedNarrowL2 && kL2PairA128 && valid_m > 112;
+                    // The paired K stage publishes both halves at once and
+                    // the fixed-scale scatter publishes one 64-row band.
+                    const int l2_epi_bars = pair_l2 ? 2 * ((l2_epi_subtiles + 3) / 4)
+                        : (kUseInt8Combine ? ((l2_epi_subtiles + 1) & ~1) : (2 * l2_epi_subtiles));
                     const int l2_gemm_stage_bars =
-                        (L2_SHAPE_K / BLOCK_K) +
-                        (kL2DirectScatter
-                             ? (kUseInt8Combine ? ((l2_epi_subtiles + 1) & ~1) : (2 * l2_epi_subtiles))
-                             : 0);
+                        (L2_SHAPE_K / BLOCK_K) / (pair_l2 ? 2 : 1) +
+                        (kL2DirectScatter ? l2_epi_bars : 0);
                     for (int i = 0; i < l2_gemm_stage_bars; ++i)
                         asm volatile("s_barrier\n\t" ::: "memory");
                 }
@@ -2600,31 +2614,33 @@ void mega_moe_fp8_kernel_unified(
                     reinterpret_cast<uint64_t>(
                         y + static_cast<int64_t>(token_idx) * kHidden) +
                     static_cast<uint64_t>(lane) * 32ull;
-                const uint8_t* fallback_row_base = static_cast<const uint8_t*>(
-                    slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k));
-                const uint64_t fallback_sf_base =
-                    reinterpret_cast<uint64_t>(fallback_row_base) + kHidden;
-                uint64_t src_sf_addr[kNumTopk];
                 float sf_lo[kNumTopk];
                 float sf_hi[kNumTopk];
-                #pragma unroll
-                for (uint32_t k = 0; k < kNumTopk; ++k) {
-                    const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
-                    const uint64_t row_base = is_valid
-                        ? reinterpret_cast<uint64_t>(
-                              slices.combine_token_buffer.get_data_buffer(token_idx, k))
-                        : reinterpret_cast<uint64_t>(fallback_row_base);
-                    src_sf_addr[k] = row_base + kHidden;
-                    const float* sfp = reinterpret_cast<const float*>(src_sf_addr[k]);
-                    (void)fallback_sf_base;
-                    asm volatile("global_load_dword %0, %1, off\n\t"
-                                 : "=v"(sf_lo[k])
-                                 : "v"(sfp + lane));
-                    if constexpr (kNumCombineGroups > kWarpSizeLocal) {
-                        if (lane < kNumCombineGroups - kWarpSizeLocal) {
-                            asm volatile("global_load_dword %0, %1, off\n\t"
-                                         : "=v"(sf_hi[k])
-                                         : "v"(sfp + kWarpSizeLocal + lane));
+                if constexpr (kFixedScale) {
+                    const float return_unit = ht_fixed_activation_scale(activation_clamp) / kFixedReturnInv;
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k)
+                        weights[k] *= return_unit;
+                } else {
+                    const uint8_t* fallback_row_base = static_cast<const uint8_t*>(
+                        slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k));
+                    #pragma unroll
+                    for (uint32_t k = 0; k < kNumTopk; ++k) {
+                        const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
+                        const uint64_t row_base = is_valid
+                            ? reinterpret_cast<uint64_t>(
+                                  slices.combine_token_buffer.get_data_buffer(token_idx, k))
+                            : reinterpret_cast<uint64_t>(fallback_row_base);
+                        const float* sfp = reinterpret_cast<const float*>(row_base + kHidden);
+                        asm volatile("global_load_dword %0, %1, off\n\t"
+                                     : "=v"(sf_lo[k])
+                                     : "v"(sfp + lane));
+                        if constexpr (kNumCombineGroups > kWarpSizeLocal) {
+                            if (lane < kNumCombineGroups - kWarpSizeLocal) {
+                                asm volatile("global_load_dword %0, %1, off\n\t"
+                                             : "=v"(sf_hi[k])
+                                             : "v"(sfp + kWarpSizeLocal + lane));
+                            }
                         }
                     }
                 }
@@ -2645,20 +2661,40 @@ void mega_moe_fp8_kernel_unified(
                                   : (j_idx * 16u + grp_in_wave));
                     #pragma unroll
                     for (uint32_t k = 0; k < kNumTopk; ++k) {
-                        const float sf_src = high_bank ? sf_hi[k] : sf_lo[k];
-                        const float sf_g = shfl_sync(sf_src, src_sf_lane);
-                        const float eff_s = weights[k] * sf_g;
+                        float eff_s = weights[k];
+                        if constexpr (!kFixedScale) {
+                            const float sf_src = high_bank ? sf_hi[k] : sf_lo[k];
+                            eff_s *= shfl_sync(sf_src, src_sf_lane);
+                        }
                         #pragma unroll
                         for (uint32_t w = 0; w < 4; ++w) {
                             const int32_t word = buf[k][w];
-                            const int32_t q0 = static_cast<int8_t>(word);
-                            const int32_t q1 = static_cast<int8_t>(word >> 8);
-                            const int32_t q2 = static_cast<int8_t>(word >> 16);
-                            const int32_t q3 = word >> 24;
-                            acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
-                            acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
-                            acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
-                            acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                            if constexpr (kFixedScale) {
+                                float q0, q1, q2, q3;
+                                asm("v_cvt_f32_i32_sdwa %0, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
+                                    "v_cvt_f32_i32_sdwa %1, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1\n\t"
+                                    "v_cvt_f32_i32_sdwa %2, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
+                                    "v_cvt_f32_i32_sdwa %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3"
+                                    : "=&v"(q0), "=&v"(q1), "=&v"(q2), "=&v"(q3) : "v"(word));
+                                using Pair = vec<float, 2>;
+                                const Pair in_lo{q0, q1}, in_hi{q2, q3}, scale{eff_s, eff_s};
+                                Pair out_lo{acc[w * 4], acc[w * 4 + 1]}, out_hi{acc[w * 4 + 2], acc[w * 4 + 3]};
+                                asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_lo) : "v"(scale), "v"(in_lo));
+                                asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_hi) : "v"(scale), "v"(in_hi));
+                                acc[w * 4] = out_lo[0];
+                                acc[w * 4 + 1] = out_lo[1];
+                                acc[w * 4 + 2] = out_hi[0];
+                                acc[w * 4 + 3] = out_hi[1];
+                            } else {
+                                const int32_t q0 = static_cast<int8_t>(word);
+                                const int32_t q1 = static_cast<int8_t>(word >> 8);
+                                const int32_t q2 = static_cast<int8_t>(word >> 16);
+                                const int32_t q3 = word >> 24;
+                                acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
+                                acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
+                                acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
+                                acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                            }
                         }
                     }
                     vec4i out0, out1;

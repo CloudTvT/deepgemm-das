@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -559,6 +560,8 @@ static void fp8_mega_moe_launch(
     // the L1 w6 weight with a trailing singleton dimension.
     const bool adjacent_gate_up = l1_dim == 7 && l1_sizes[6] == 1;
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
+    const char* fixed_scale_env = std::getenv("DG_MEGA_HT_FIXED_SCALE");
+    const bool fixed_scale = fixed_scale_env != nullptr && std::atoi(fixed_scale_env) != 0;
     TORCH_CHECK(pair32_weights == (l2_dim == 7),
                 "MegaMoE L1 and L2 must both use pair32 for phased decode");
     TORCH_CHECK(!adjacent_gate_up || (!is_int8 && l2_dim == 6),
@@ -1256,6 +1259,13 @@ static void fp8_mega_moe_launch(
                 "Same-lane gate/up requires FP8 HT BM128/BK64 with full BN768/12-wave L1; "
                 "repack with the default layout for other paths");
 
+    TORCH_CHECK(!fixed_scale ||
+                (adjacent_gate_up && DG_MEGAMOE_DBUG == 0 && hidden % 1024 == 0 && hidden <= 8192 &&
+                 (block_n_ht == 512 || hidden % 768 == 0 || hidden % 768 == 512) &&
+                 activation_clamp > 0.0f && std::isfinite(activation_clamp)),
+                "DG_MEGA_HT_FIXED_SCALE requires same-lane FP8 HT, "
+                "an INT8-scatter-compatible L2 width and a finite positive clamp");
+
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -1264,7 +1274,7 @@ static void fp8_mega_moe_launch(
     const size_t smem_bytes_ht =
         (expert_count_bytes <= ht_static_capacity ? 0 : expert_count_aligned);
 #else
-    TORCH_CHECK(!adjacent_gate_up, "Same-lane gate/up requires HT support in this build");
+    TORCH_CHECK(!adjacent_gate_up && !fixed_scale, "Same-lane gate/up and fixed scale require HT support");
 #endif
 
 #if !defined(DG_MEGA_SKIP_LL)
@@ -1356,7 +1366,7 @@ static void fp8_mega_moe_launch(
                 "[cfg] rank=%d/%d tokens=%lld max=%lld all=%lld expected=%.1f "
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
-                "lb=%d mathw=%d smem=%zu l1_same_lane=%d\n",
+                "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1378,7 +1388,7 @@ static void fp8_mega_moe_launch(
                    intermediate_hidden % 384 == 0) ? "w12p"
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
-                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up));
+                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), static_cast<int>(fixed_scale));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1510,14 +1520,22 @@ static void fp8_mega_moe_launch(
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
-    #define LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, BN, L2_WAVES) \
+    #define LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, BN, L2_WAVES, FIXED_SCALE) \
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, \
-            12, 12, 2, 2, BN, false, EPR, NR, DG_MEGA_KRING, 768, L2_WAVES, 0, false, 0, true> \
+            12, 12, 2, 2, BN, false, EPR, NR, DG_MEGA_KRING, 768, L2_WAVES, 0, false, 0, true, FIXED_SCALE> \
                 <<<NUM_SMS, 768, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
     #define LAUNCH_W12P_SEL(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         do { \
             if (adjacent_gate_up) { \
-                LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 512, 8); \
+                if constexpr (DG_MEGAMOE_DBUG == 0 && (HIDDEN) % 1024 == 0 && (HIDDEN) <= 8192) { \
+                    if (fixed_scale) { \
+                        LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 512, 8, true); \
+                    } else { \
+                        LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 512, 8, false); \
+                    } \
+                } else { \
+                    LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 512, 8, false); \
+                } \
             } else { \
                 LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); \
             } \
@@ -1690,7 +1708,16 @@ static void fp8_mega_moe_launch(
                (hy4: 2*ih = 4096). */ \
             if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
                 if (adjacent_gate_up) { \
-                    LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 768, 12); } \
+                    if constexpr (DG_MEGAMOE_DBUG == 0 && (HIDDEN) % 1024 == 0 && (HIDDEN) <= 8192 && \
+                                  ((HIDDEN) % 768 == 0 || (HIDDEN) % 768 == 512)) { \
+                        if (fixed_scale) { \
+                            LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 768, 12, true); \
+                        } else { \
+                            LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 768, 12, false); \
+                        } \
+                    } else { \
+                        LAUNCH_HT_SAME_LANE(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR, 768, 12, false); \
+                    } } \
                 else { LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
             else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
                 if (use_l1w12) { \
