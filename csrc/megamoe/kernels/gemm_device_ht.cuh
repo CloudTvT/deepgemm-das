@@ -899,7 +899,7 @@ template <int32_t N, int K,
           int kGroupSizeArg = 0, bool kAbsNColBaseArg = false,
           bool kRegOptArg = false, bool kPairA128 = false,
           bool kAdjacentGateUp = false, bool kFixedScale = false,
-          int kMinValidRows = 0, bool kStageFullRow = false>
+          int kMinValidRows = 0, bool kStageFullRow = false, bool kStaticFastMath = false>
 __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -1625,7 +1625,7 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                         u[i + j] = fminf(fmaxf(up[j], -up_limit), up_limit);
                     }
                 }
-                if (__builtin_expect(fast_math_u, 1)) {
+                if (kStaticFastMath || __builtin_expect(fast_math_u, 1)) {
                     asm volatile("");
                     #pragma unroll
                     for (int i = 0; i < kMmacVgprs; ++i)

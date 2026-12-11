@@ -186,7 +186,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kL1TailAllWarps = false,
           uint32_t kL1WideTilesArg = 0,
           bool kAdjacentGateUp = false, bool kFixedScale = false,
-          bool kFullRowScale = false, bool kFp8Return = false>
+          bool kFullRowScale = false, bool kFp8Return = false,
+          bool kStaticFastMath = false>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -642,6 +643,7 @@ void mega_moe_fp8_kernel_unified(
         (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
 
     static_assert(!kFp8Return || (kFullRowScale && kUseInt8Combine));
+    static_assert(!kStaticFastMath || kFullRowScale);
     static_assert(!kFixedScale || (kAdjacentGateUp && kL1ShortRows && kL2ShortRows && kUseInt8Combine),
                   "Fixed scale requires the full-width FP8 HT L1 and the INT8 L2 scatter");
     static_assert(!kFullRowScale || (!kFixedScale && kAdjacentGateUp && kL1ShortRows &&
@@ -1718,7 +1720,8 @@ void mega_moe_fp8_kernel_unified(
                                          kL1PairA128 && (decltype(rows_tag)::value == 128 ||
                                              ((kFixedScale || kStageBF16) && decltype(rows_tag)::value >= 64)),
                                          kAdjacentGateUp, kFixedScale,
-                                         kFixedScale ? 0 : decltype(min_rows_tag)::value, kStageBF16>(
+                                         kFixedScale ? 0 : decltype(min_rows_tag)::value,
+                                         kStageBF16, kStaticFastMath>(
                                     matrixA, l1_weights, expert_b_base_l1,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,

@@ -1273,6 +1273,9 @@ static void fp8_mega_moe_launch(
     const char* fp8_return_env = std::getenv("DG_MEGA_HT_FP8_RETURN");
     const bool fp8_return = full_row_scale && fp8_return_env != nullptr &&
                             std::atoi(fp8_return_env) != 0;
+    const char* l1_fast_math_env = std::getenv("DG_MEGA_HT_SPECIALIZE_FAST_MATH");
+    const bool l1_static_fast_math = fp8_return && fast_math &&
+        l1_fast_math_env != nullptr && std::atoi(l1_fast_math_env) != 0;
 
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
@@ -1285,6 +1288,7 @@ static void fp8_mega_moe_launch(
     constexpr bool fixed_scale = false;
     constexpr bool full_row_scale = false;
     constexpr bool fp8_return = false;
+    constexpr bool l1_static_fast_math = false;
 #endif
 
 #if !defined(DG_MEGA_SKIP_LL)
@@ -1376,7 +1380,8 @@ static void fp8_mega_moe_launch(
                 "[cfg] rank=%d/%d tokens=%lld max=%lld all=%lld expected=%.1f "
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
-                "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d fp8_return=%d\n",
+                "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
+                "fp8_return=%d specialized_fast_math=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1399,7 +1404,7 @@ static void fp8_mega_moe_launch(
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
                 cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), static_cast<int>(fixed_scale),
-                static_cast<int>(full_row_scale), static_cast<int>(fp8_return));
+                static_cast<int>(full_row_scale), static_cast<int>(fp8_return), static_cast<int>(l1_static_fast_math));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1458,11 +1463,14 @@ static void fp8_mega_moe_launch(
 
     // ---- Launch macros (both families; only the selected family is taken) -
 #if !defined(DG_MEGA_SKIP_HT)
-    #define LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN) \
+    #define LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, STATIC_FAST_MATH) \
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BM, 64, NUM_SMS, NDISP_SMS, \
             NTW, NMATH, 2, 2, BN, IS_INT8, EPR, NR, DG_MEGA_KRING, L1_BN, L2W, \
-            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN> \
+            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, STATIC_FAST_MATH> \
                 <<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+
+    #define LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN) \
+        LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, false)
 
     #define LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE) \
         LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, false)
@@ -1485,7 +1493,10 @@ static void fp8_mega_moe_launch(
                         } \
                         if constexpr ((BN) == 768 && (IH) % 256 == 0 && (HIDDEN) >= (IH)) { \
                             if (full_row_scale) { \
-                                if (fp8_return) { \
+                                if (l1_static_fast_math) { \
+                                    LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true, true); \
+                                } else if (fp8_return) { \
                                     LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
                                         IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true); \
                                 } else { \
@@ -2155,6 +2166,8 @@ static void fp8_mega_moe_launch(
     #undef LAUNCH_HT_FOR_SMS
     #undef LAUNCH_HT_UNIFIED
     #undef LAUNCH_HT_UNIFIED_LAYOUT
+    #undef LAUNCH_HT_UNIFIED_LAYOUT_RETURN
+    #undef LAUNCH_HT_UNIFIED_LAYOUT_MATH
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W
