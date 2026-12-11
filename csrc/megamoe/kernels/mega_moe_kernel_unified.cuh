@@ -643,7 +643,25 @@ void mega_moe_fp8_kernel_unified(
         (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
 
     static_assert(!kFp8Return || (kFullRowScale && kUseInt8Combine));
+    // Leave space in the BF16-sized slot for base alignment and one 64 B
+    // scale line per tile. Both payload and sideband start on a 64 B boundary.
+    constexpr uint32_t kReturnScaleStride = 64;
+    constexpr bool kInterleavedReturnScales = kFp8Return && kUseL2W12X &&
+        kL2ShortRows && kL2WideN == 768 && (!kL2HasTail || kL2TailN == 512) &&
+        (kReturnScaleStride - 1 + kHidden +
+         ((kHidden + kL2WideN - 1) / kL2WideN) * kReturnScaleStride <= 2 * kHidden);
     static_assert(!kStaticFastMath || kFullRowScale);
+    auto return_row_base = [](const void* slot) {
+        const auto ptr = reinterpret_cast<uint64_t>(slot);
+        return kInterleavedReturnScales ? align_u64(ptr, kReturnScaleStride) : ptr;
+    };
+    constexpr bool kCacheReturnAddress = kFp8Return && kL2Groups >= 4 && kL2Groups % 2 == 0;
+    auto get_cached_return_address = [&](uint32_t row) {
+        // Full-row quantization writes scale slot 0. Slots 2 and 3 hold an
+        // aligned pointer that the L1 completion signal publishes with the scale.
+        return reinterpret_cast<uint64_t*>(slices.l2_sf_buffer.get_data_buffer<float>(0) +
+                                           static_cast<uint64_t>(row) * kL2Groups + 2);
+    };
     static_assert(!kFixedScale || (kAdjacentGateUp && kL1ShortRows && kL2ShortRows && kUseInt8Combine),
                   "Fixed scale requires the full-width FP8 HT L1 and the INT8 L2 scatter");
     static_assert(!kFullRowScale || (!kFixedScale && kAdjacentGateUp && kL1ShortRows &&
@@ -1848,6 +1866,14 @@ void mega_moe_fp8_kernel_unified(
                 static_assert(kNumThreads % kQuantLanes == 0);
                 __syncthreads();
                 if (smem_tile_id != 0) {
+                    if constexpr (kCacheReturnAddress) {
+                        for (uint32_t row = thread_idx; row < valid_m; row += kNumThreads) {
+                            const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + row);
+                            void* dst = slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx);
+                            *get_cached_return_address(m_idx + row) =
+                                return_row_base(sym_map_dst(dst, meta.rank_idx));
+                        }
+                    }
                     decode_pair32::quantize_decode_l1_rows<
                         kIntermediateHidden, kNumThreads / kQuantLanes, 3, kL2Groups, kQuantLanes>(
                         slices.l2_output_buffer.get_data_buffer<uint16_t>(0) +
@@ -2098,11 +2124,13 @@ void mega_moe_fp8_kernel_unified(
                 // Pre-cache destination row pointers for l2_scatter_rows before
                 // the existing barrier (zero extra barriers).
                 for (uint32_t r = thread_idx; r < valid_m; r += kNumThreads) {
-                    const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
-                    void* dst_ptr = slices.combine_token_buffer.get_data_buffer(
-                        meta.token_idx, meta.topk_idx);
-                    smem_dst_row_ptr[r] = static_cast<uint8_t*>(
-                        sym_map_dst(dst_ptr, meta.rank_idx));
+                    if constexpr (kCacheReturnAddress) {
+                        smem_dst_row_ptr[r] = reinterpret_cast<uint8_t*>(*get_cached_return_address(m_idx + r));
+                    } else {
+                        const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
+                        void* dst_ptr = slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx);
+                        smem_dst_row_ptr[r] = reinterpret_cast<uint8_t*>(return_row_base(sym_map_dst(dst_ptr, meta.rank_idx)));
+                    }
                 }
                 __syncthreads();
 #ifdef DG_MEGA_W12P_DBG
@@ -2209,6 +2237,13 @@ void mega_moe_fp8_kernel_unified(
                             : 0u;
                         if constexpr (kL2ShortRows) {
                             auto compute_short_l2 = [&](auto row_tag, auto n_tag, auto waves_tag) {
+                                // The 64-row payload reuses A LDS. Its FP32 scales
+                                // fit after the live L2 input-scale table.
+                                constexpr bool kWideFp8Return =
+                                    kFp8Return && kL2PairA128 && decltype(n_tag)::value == 768 &&
+                                    decltype(row_tag)::value >= 96 && kALdsCap >= 64 * 768 &&
+                                    kSiluResultElems * sizeof(hip_bfloat16) >=
+                                        (kL2ScaleTableFloats + 64 * 20) * sizeof(float);
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, decltype(row_tag)::value, decltype(n_tag)::value,
                                          BLOCK_K, decltype(waves_tag)::value, kIsInt8, true,
@@ -2219,12 +2254,14 @@ void mega_moe_fp8_kernel_unified(
                                          (decltype(row_tag)::value == 128 ||
                                           (kFp8Return && decltype(n_tag)::value == 768 &&
                                            decltype(row_tag)::value >= 64)),
-                                         kFixedScale, kFullRowScale, kFp8Return>(
+                                         kFixedScale, kFullRowScale, kFp8Return, kWideFp8Return,
+                                         kInterleavedReturnScales ? kL2WideN : 0>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
                                     &smem_bar_count, &smem_bar_sense, static_cast<int32_t>(n_col_base),
-                                    smem_dst_row_ptr, dst_ptr_lds);
+                                    smem_dst_row_ptr, dst_ptr_lds,
+                                    kWideFp8Return ? smem_l2_scale + kL2ScaleTableFloats : nullptr);
                             };
                             auto dispatch_short_l2 = [&](auto n_tag, auto waves_tag) {
                                 if (valid_m <= 32) compute_short_l2(std::integral_constant<int, 32>{}, n_tag, waves_tag);
@@ -2657,7 +2694,7 @@ void mega_moe_fp8_kernel_unified(
             const uint32_t fallback_k = __builtin_ctz(valid_mask);
             const float* weights_in =
                 slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx);
-            const uint64_t fallback_addr = reinterpret_cast<uint64_t>(
+            const uint64_t fallback_addr = return_row_base(
                 slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k)) +
                 static_cast<uint64_t>(lane) * 16ull;
             float weights[kNumTopk];
@@ -2669,7 +2706,7 @@ void mega_moe_fp8_kernel_unified(
                 // k is a compile-time constant here, so the routed address stays
                 // a strength-reduced offset and the select costs two cndmasks.
                 src_addr[k] = is_valid
-                    ? reinterpret_cast<uint64_t>(
+                    ? return_row_base(
                           slices.combine_token_buffer.get_data_buffer(token_idx, k)) +
                           static_cast<uint64_t>(lane) * 16ull
                     : fallback_addr;
@@ -2690,6 +2727,17 @@ void mega_moe_fp8_kernel_unified(
                     reinterpret_cast<uint64_t>(
                         y + static_cast<int64_t>(token_idx) * kHidden) +
                     static_cast<uint64_t>(lane) * 32ull;
+                auto scale_offset = [](uint32_t group) {
+                    if constexpr (kInterleavedReturnScales) {
+                        constexpr uint32_t kGroupsPerTile = kL2WideN / 64;
+                        const uint32_t tile = group / kGroupsPerTile;
+                        const uint32_t end = constexpr_min((tile + 1) * kL2WideN, kHidden);
+                        return end + tile * kReturnScaleStride +
+                               (group % kGroupsPerTile) * static_cast<uint32_t>(sizeof(float));
+                    } else {
+                        return kHidden + group * static_cast<uint32_t>(sizeof(float));
+                    }
+                };
                 float sf_lo[kNumTopk];
                 float sf_hi[kNumTopk];
                 if constexpr (kFixedScale) {
@@ -2704,25 +2752,29 @@ void mega_moe_fp8_kernel_unified(
                     for (uint32_t k = 0; k < kNumTopk; ++k) {
                         const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
                         const uint64_t row_base = is_valid
-                            ? reinterpret_cast<uint64_t>(
+                            ? return_row_base(
                                   slices.combine_token_buffer.get_data_buffer(token_idx, k))
-                            : reinterpret_cast<uint64_t>(fallback_row_base);
-                        const float* sfp = reinterpret_cast<const float*>(row_base + kHidden);
+                            : return_row_base(fallback_row_base);
+                        const auto low_addr = row_base + scale_offset(lane);
                         asm volatile("global_load_dword %0, %1, off\n\t"
                                      : "=v"(sf_lo[k])
-                                     : "v"(sfp + lane));
+                                     : "v"(low_addr));
                         if constexpr (kNumCombineGroups > kWarpSizeLocal) {
                             if (lane < kNumCombineGroups - kWarpSizeLocal) {
                                 asm volatile("global_load_dword %0, %1, off\n\t"
                                              : "=v"(sf_hi[k])
-                                             : "v"(sfp + kWarpSizeLocal + lane));
+                                             : "v"(row_base + scale_offset(kWarpSizeLocal + lane)));
                             }
                         }
                     }
                 }
 
                 auto issue_i8_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
-                    const uint64_t off = static_cast<uint64_t>(j_idx) * kI8StepBytes;
+                    uint64_t off = static_cast<uint64_t>(j_idx) * kI8StepBytes;
+                    if constexpr (kInterleavedReturnScales) {
+                        const uint32_t column = static_cast<uint32_t>(off) + lane * 16;
+                        off += (column / kL2WideN) * kReturnScaleStride;
+                    }
                     #pragma unroll
                     for (uint32_t k = 0; k < kNumTopk; ++k) {
                         gload_vec4(src_addr[k] + off, buf[k]);
