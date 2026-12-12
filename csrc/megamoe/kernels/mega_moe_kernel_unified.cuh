@@ -2210,6 +2210,9 @@ void mega_moe_fp8_kernel_unified(
                 // the GEMM is instantiated for: hardcoding 8 here left warps
                 // 8..15 out of a 16-warp L2 tile, so their output columns
                 // were never computed (silently wrong results).
+                constexpr bool kL2TailProducerEligible =
+                    kFp8Return && kFullRowScale && kL2PairA128 &&
+                    kUseL2W12X && kL2HasTail && kL2TailN == 512 && kNumTotalWarps == 12;
                 const int l2_math_warps = kUseL2W12X
                     ? (l2_wide_tile ? 12 : 8)
                     : static_cast<int>(kNumMathWarpsL2);
@@ -2239,6 +2242,8 @@ void mega_moe_fp8_kernel_unified(
                             auto compute_short_l2 = [&](auto row_tag, auto n_tag, auto waves_tag) {
                                 // The 64-row payload reuses A LDS. Its FP32 scales
                                 // fit after the live L2 input-scale table.
+                                constexpr bool kExternalAProducer = kL2TailProducerEligible &&
+                                    decltype(n_tag)::value == 512 && decltype(row_tag)::value >= 64;
                                 constexpr bool kWideFp8Return =
                                     kFp8Return && kL2PairA128 && decltype(n_tag)::value == 768 &&
                                     decltype(row_tag)::value >= 96 && kALdsCap >= 64 * 768 &&
@@ -2250,12 +2255,14 @@ void mega_moe_fp8_kernel_unified(
                                          kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
                                          kALdsCap, kUseInt8Combine,
                                          decltype(n_tag)::value == 768,
-                                         kL2PairA128 && (decltype(n_tag)::value == 768 || kFixedNarrowL2) &&
+                                         kExternalAProducer || (kL2PairA128 &&
+                                         (decltype(n_tag)::value == 768 || kFixedNarrowL2) &&
                                          (decltype(row_tag)::value == 128 ||
                                           (kFp8Return && decltype(n_tag)::value == 768 &&
-                                           decltype(row_tag)::value >= 64)),
+                                           decltype(row_tag)::value >= 64))),
                                          kFixedScale, kFullRowScale, kFp8Return, kWideFp8Return,
-                                         kInterleavedReturnScales ? kL2WideN : 0>(
+                                         kInterleavedReturnScales ? kL2WideN : 0,
+                                         kExternalAProducer>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
@@ -2384,8 +2391,36 @@ void mega_moe_fp8_kernel_unified(
                     const int l2_gemm_stage_bars =
                         (L2_SHAPE_K / BLOCK_K) / (pair_l2 ? 2 : 1) +
                         (kL2DirectScatter ? l2_epi_bars : 0);
-                    for (int i = 0; i < l2_gemm_stage_bars; ++i)
-                        asm volatile("s_barrier\n\t" ::: "memory");
+                    if (kL2TailProducerEligible && !l2_wide_tile && l2_epi_subtiles >= 4) {
+                        constexpr uint32_t kKPair = 128;
+                        constexpr uint32_t kRowsPerMatrixLoad = 16;
+                        const uint32_t stage_bytes = l2_epi_subtiles * kRowsPerMatrixLoad * kKPair;
+                        const uint32_t low_row = (epilogue_warp_idx - 8) * kRowsPerMatrixLoad;
+                        const uint32_t high_row = low_row + 4 * kRowsPerMatrixLoad;
+                        auto issue_a = [&](uint32_t row, uint32_t pair) {
+                            if (row < valid_m) {
+                                const auto addr = reinterpret_cast<uint64_t>(matrixA) +
+                                                  static_cast<uint64_t>(row) * L2_SHAPE_K + pair * kKPair;
+                                const auto desc = make_matrix_resource_uniform_ht(addr, L2_SHAPE_K);
+                                const uint32_t soff = (static_cast<uint32_t>(reinterpret_cast<size_t>(a_lds_ht)) +
+                                                       (pair & 1) * stage_bytes + row * kKPair) | 0x80000000u;
+                                asm volatile("matrix_load_128x16_b8 %0, %1, moffset:0 t lds"
+                                             :: "s"(desc), "s"(soff) : "memory");
+                            }
+                        };
+                        // Each publication retires a complete K128 pair. After
+                        // the barrier the producers may load the other LDS slot.
+                        for (uint32_t pair = 0; pair < L2_SHAPE_K / kKPair; ++pair) {
+                            issue_a(low_row, pair);
+                            issue_a(high_row, pair);
+                            wait_vmcnt_all_barrier_ht<0>();
+                        }
+                        for (int i = 0; i < l2_epi_bars; ++i)
+                            asm volatile("s_barrier\n\t" ::: "memory");
+                    } else {
+                        for (int i = 0; i < l2_gemm_stage_bars; ++i)
+                            asm volatile("s_barrier\n\t" ::: "memory");
+                    }
                 }
                 if constexpr (BLOCK_M >= 256) {
                     for (uint32_t r = thread_idx; r < valid_m; r += kNumThreads) {

@@ -1373,57 +1373,69 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
                          : "=v"(a_regs[(SLOT)].i32x4[0]) : "v"(BASE), "n"(offset) : "memory");\
         } while (0)
 
-    #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH)                             \
-        do {                                                                         \
-            if constexpr ((M) < kMSubtiles) {                                        \
-                wait_lgkmcnt_raw_ht<((M) + 1 < kMSubtiles) ? 1 : 0>();               \
-                MFMA_M_BLOCK_HT(M, (M) % kASlots, B_CUR);                            \
-                if constexpr ((M) + 2 < kMSubtiles) {                                \
-                    READ_A_K128_HT(a_pair_lane, (M) + 2, ((M) + 2) % kASlots);       \
-                }                                                                    \
-                constexpr int frag = (M) * 4 / kMSubtiles;                           \
-                if constexpr ((PREFETCH) && ((M) == 0 ||                             \
-                              frag != ((M) - 1) * 4 / kMSubtiles)) {                 \
-                    LOAD_B_FRAG_HT(frag, B_NXT);                                     \
-                }                                                                    \
-            }                                                                        \
+    // A for both K64 halves was published by the K128 CTA barrier.
+    // Use the dead slots 0 and 1 near the end of the even half to start the
+    // odd half's first two LDS reads. The last even wait may leave odd row 0 pending.
+    constexpr bool kCarryAReads = kPairA128 && kStageFullRow && kStaticFastMath &&
+        kMSubtiles == 8 && kASlots == 4;
+
+    #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH, EARLY_ODD)                \
+        do {                                                                       \
+            if constexpr ((M) < kMSubtiles) {                                      \
+                wait_lgkmcnt_raw_ht<((M) + 1 < kMSubtiles || (EARLY_ODD)) ? 1 : 0>();\
+                MFMA_M_BLOCK_HT(M, (M) % kASlots, B_CUR);                          \
+                if constexpr ((M) + 2 < kMSubtiles) {                              \
+                    READ_A_K128_HT(a_pair_lane, (M) + 2, ((M) + 2) % kASlots);     \
+                }                                                                  \
+                if constexpr ((EARLY_ODD) && (M) >= 6) {                           \
+                    READ_A_K128_HT(a_pair_lane + 1024, (M) - 6, (M) - 6);          \
+                }                                                                  \
+                constexpr int frag = (M) * 4 / kMSubtiles;                         \
+                if constexpr ((PREFETCH) && ((M) == 0 ||                           \
+                              frag != ((M) - 1) * 4 / kMSubtiles)) {               \
+                    LOAD_B_FRAG_HT(frag, B_NXT);                                   \
+                }                                                                  \
+            }                                                                      \
         } while (0)
 
-    #define COMPUTE_TILE_A128_HT(KT, STAGE, B_CUR, B_NXT, PREFETCH)                    \
-        do {                                                                    \
-            const int s_k_off = ((KT) + 2) * b_stride_bytes;                    \
-            const int a_pair_lane = a_lds_read_base_lane +                      \
-                (STAGE) * (2 * kAStageBytes) + ((KT) & 1) * 1024;                 \
-            AOperandHT a_regs[kASlots];                                         \
-            READ_A_K128_HT(a_pair_lane, 0, 0);                                  \
-            READ_A_K128_HT(a_pair_lane, 1, 1);                                  \
-            COMPUTE_M_A128_HT(0, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(1, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(2, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(3, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(4, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(5, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(6, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(7, B_CUR, B_NXT, PREFETCH);                       \
+    #define COMPUTE_TILE_A128_HT(KT, STAGE, B_CUR, B_NXT, PREFETCH, ODD)           \
+        do {                                                                       \
+            const int s_k_off = ((KT) + 2) * b_stride_bytes;                       \
+            const int a_pair_lane = a_lds_read_base_lane +                         \
+                (STAGE) * (2 * kAStageBytes) + ((KT) & 1) * 1024;                  \
+            constexpr bool early_odd = kCarryAReads && !(ODD);                     \
+            if constexpr (!kCarryAReads || !(ODD)) {                               \
+                READ_A_K128_HT(a_pair_lane, 0, 0);                                 \
+                READ_A_K128_HT(a_pair_lane, 1, 1);                                 \
+            }                                                                      \
+            COMPUTE_M_A128_HT(0, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(1, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(2, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(3, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(4, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(5, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(6, B_CUR, B_NXT, PREFETCH, early_odd);               \
+            COMPUTE_M_A128_HT(7, B_CUR, B_NXT, PREFETCH, early_odd);               \
         } while (0)
 
     #define COMPUTE_K_PAIR_A128_HT(KT, STAGE, B_CUR, B_ODD, B_NXT, PREFETCH_A, PREFETCH_B)\
-        do {                                                                      \
-            /* Retire the current A and even B, keeping the odd B in flight. */   \
-            wait_vmcnt_all_barrier_ht<kNFragments>();                             \
-            /* The third LDS slot lets us request the A pair two stages ahead. */ \
-            if constexpr (PREFETCH_A) LOAD_A_K128_HT((KT) + 4, ((STAGE) + 2) % 3);\
-            COMPUTE_TILE_A128_HT((KT), (STAGE), B_CUR, B_NXT, PREFETCH_B);        \
-            __builtin_amdgcn_sched_barrier(0);                                    \
-            if constexpr (!(PREFETCH_B)) {                                        \
-                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");                  \
-            } else if ((PREFETCH_A) && do_load_a0) {                              \
+        do {                                                                       \
+            /* Retire the current A and even B, keeping the odd B in flight. */    \
+            wait_vmcnt_all_barrier_ht<kNFragments>();                              \
+            /* The third LDS slot lets us request the A pair two stages ahead. */  \
+            if constexpr (PREFETCH_A) LOAD_A_K128_HT((KT) + 4, ((STAGE) + 2) % 3); \
+            AOperandHT a_regs[kASlots];                                            \
+            COMPUTE_TILE_A128_HT((KT), (STAGE), B_CUR, B_NXT, PREFETCH_B, false);  \
+            __builtin_amdgcn_sched_barrier(0);                                     \
+            if constexpr (!(PREFETCH_B)) {                                         \
+                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");                   \
+            } else if ((PREFETCH_A) && do_load_a0) {                               \
                 asm volatile("s_waitcnt vmcnt(%0)" :: "n"(kNFragments + 1) : "memory");\
-            } else {                                                              \
+            } else {                                                               \
                 asm volatile("s_waitcnt vmcnt(%0)" :: "n"(kNFragments) : "memory");\
-            }                                                                     \
-            __builtin_amdgcn_sched_barrier(0);                                    \
-            COMPUTE_TILE_A128_HT((KT) + 1, (STAGE), B_ODD, B_CUR, PREFETCH_B);    \
+            }                                                                      \
+            __builtin_amdgcn_sched_barrier(0);                                     \
+            COMPUTE_TILE_A128_HT((KT) + 1, (STAGE), B_ODD, B_CUR, PREFETCH_B, true);\
         } while (0)
 
     // =========================================================================
@@ -2149,7 +2161,7 @@ template <int32_t N, int K, int32_t GROUP_SIZE,
           int kALdsCapacityBytes = kAStagesArg * BLOCK_M * BLOCK_K,
           bool kInt8Combine = false, bool kPackedScale = false, bool kPairA128 = false,
           bool kFixedScale = false, bool kFullRowMode = false,
-          bool kFp8Return = false, bool kBand64 = false, int kInterleavedReturnTileN = 0>
+          bool kFp8Return = false, bool kBand64 = false, int kInterleavedReturnTileN = 0, bool kExternalAProducer = false>
 __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB_w6,
@@ -2249,7 +2261,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     const int a_lds_write_bytes0 = a_load_m0 * BLOCK_K;
     const int a_lds_write_bytes1 = a_load_m1 * BLOCK_K;
     const int a_lds_write_bytes = a_lds_write_bytes0;
-    const bool do_load_a0 = (a_load_m0 < valid_m_u);
+    const bool do_load_a0 = !kExternalAProducer && a_load_m0 < valid_m_u;
     const bool do_load_a1 = (kNumALoadsPerWarp > 1) && (a_load_m1 < valid_m_u);
     const int my_a_per_tile = (do_load_a0 ? 1 : 0) + (do_load_a1 ? 1 : 0);
 
@@ -2324,8 +2336,10 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         (BLOCK_M == 128 || (kFullRowMode && BLOCK_M >= 64 && BLOCK_M < 128)) &&
         kAStages == 4 &&
         ((BLOCK_N == 768 && NUM_WARPS == 12) ||
-         (kFixedScale && BLOCK_N == 512 && NUM_WARPS == 8)) &&
+         ((kFixedScale || kExternalAProducer) && BLOCK_N == 512 && NUM_WARPS == 8)) &&
         kNFragments == 4 && kNumALoadsPerWarp == 1 && K_IN_ITERS == 6 && k_tiles % 6 == 0));
+    static_assert(!kExternalAProducer || (kPairA128 && kFullRowMode && kFp8Return &&
+        BLOCK_N == 512 && NUM_WARPS == 8));
     BOperandHT b_even0, b_even1, b_even2, b_even3;
     BOperandHT b_odd0, b_odd1, b_odd2, b_odd3;
     BOperandHT b_tri0, b_tri1, b_tri2, b_tri3;
@@ -2641,40 +2655,51 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                          : "=v"(a_regs[(SLOT)].i32x4[0]) : "v"(BASE), "n"(offset) : "memory");\
         } while (0)
 
-    #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH)                        \
-        do {                                                                    \
-            wait_lgkmcnt_raw_ht<((M) + 1 < kMSubtiles) ? 1 : 0>();                \
-            MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_CUR);                          \
-            if constexpr ((M) + 2 < kMSubtiles) {                                 \
-                READ_A_K128_HT(a_pair_lane, (M) + 2, ((M) + 2) % kASlots);        \
-            }                                                                     \
+    // Both K64 halves were published together. While the final even
+    // M fragments compute, read the first two odd A fragments into
+    // the freed slots and let one request survive the last even wait.
+    constexpr bool kCarryLdsAcrossHalves = kBand64 && kFp8Return &&
+        kPairA128 && !kExternalAProducer && kMSubtiles == 8 && kASlots == 4;
+
+    #define COMPUTE_M_A128_HT(M, B_CUR, B_NXT, PREFETCH, EARLY_ODD)                   \
+        do {                                                                          \
+            wait_lgkmcnt_raw_ht<((M) + 1 < kMSubtiles || (EARLY_ODD)) ? 1 : 0>();     \
+            MFMA_M_BLOCK_GW_HT(M, (M) % kASlots, B_CUR);                              \
+            if constexpr ((M) + 2 < kMSubtiles) {                                     \
+                READ_A_K128_HT(a_pair_lane, (M) + 2, ((M) + 2) % kASlots);            \
+            }                                                                         \
+            if constexpr ((EARLY_ODD) && (M) >= 6) {                                  \
+                READ_A_K128_HT(a_pair_lane + 1024, (M) - 6, (M) - 6);                 \
+            }                                                                         \
             constexpr int fragment = ((M) * kNFragments + kMSubtiles - 1) / kMSubtiles;\
-            if constexpr ((PREFETCH) && fragment < kNFragments &&                 \
-                          fragment * kMSubtiles / kNFragments == (M)) {           \
-                LOAD_B_FRAG_GW_HT(fragment, B_NXT);                               \
-            }                                                                     \
+            if constexpr ((PREFETCH) && fragment < kNFragments &&                     \
+                          fragment * kMSubtiles / kNFragments == (M)) {               \
+                LOAD_B_FRAG_GW_HT(fragment, B_NXT);                                   \
+            }                                                                         \
         } while (0)
 
-    #define COMPUTE_TILE_A128_HT(KT, B_CUR, B_NXT, PREFETCH)                    \
-        do {                                                                    \
-            const int s_k_off = ((KT) + 2) * b_stride_bytes;                    \
-            const int a_pair_lane = a_lds_read_base_lane +                      \
-                (((KT) / 2) & 1) * (2 * kAStageBytes) + ((KT) & 1) * 1024;      \
-            AOperandHT a_regs[kASlots];                                         \
-            READ_A_K128_HT(a_pair_lane, 0, 0);                                  \
-            READ_A_K128_HT(a_pair_lane, 1, 1);                                  \
-            COMPUTE_M_A128_HT(0, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(1, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(2, B_CUR, B_NXT, PREFETCH);                       \
-            COMPUTE_M_A128_HT(3, B_CUR, B_NXT, PREFETCH);                       \
-            if constexpr (kMSubtiles > 4)                                         \
-                COMPUTE_M_A128_HT(4, B_CUR, B_NXT, PREFETCH);                     \
-            if constexpr (kMSubtiles > 5)                                         \
-                COMPUTE_M_A128_HT(5, B_CUR, B_NXT, PREFETCH);                     \
-            if constexpr (kMSubtiles > 6)                                         \
-                COMPUTE_M_A128_HT(6, B_CUR, B_NXT, PREFETCH);                     \
-            if constexpr (kMSubtiles > 7)                                         \
-                COMPUTE_M_A128_HT(7, B_CUR, B_NXT, PREFETCH);                     \
+    #define COMPUTE_TILE_A128_HT(KT, B_CUR, B_NXT, PREFETCH, ODD)                     \
+        do {                                                                          \
+            const int s_k_off = ((KT) + 2) * b_stride_bytes;                          \
+            const int a_pair_lane = a_lds_read_base_lane +                            \
+                (((KT) / 2) & 1) * (2 * kAStageBytes) + ((KT) & 1) * 1024;            \
+            constexpr bool early_odd = kCarryLdsAcrossHalves && !(ODD);               \
+            if constexpr (!kCarryLdsAcrossHalves || !(ODD)) {                         \
+                READ_A_K128_HT(a_pair_lane, 0, 0);                                    \
+                READ_A_K128_HT(a_pair_lane, 1, 1);                                    \
+            }                                                                         \
+            COMPUTE_M_A128_HT(0, B_CUR, B_NXT, PREFETCH, early_odd);                  \
+            COMPUTE_M_A128_HT(1, B_CUR, B_NXT, PREFETCH, early_odd);                  \
+            COMPUTE_M_A128_HT(2, B_CUR, B_NXT, PREFETCH, early_odd);                  \
+            COMPUTE_M_A128_HT(3, B_CUR, B_NXT, PREFETCH, early_odd);                  \
+            if constexpr (kMSubtiles > 4)                                             \
+                COMPUTE_M_A128_HT(4, B_CUR, B_NXT, PREFETCH, early_odd);              \
+            if constexpr (kMSubtiles > 5)                                             \
+                COMPUTE_M_A128_HT(5, B_CUR, B_NXT, PREFETCH, early_odd);              \
+            if constexpr (kMSubtiles > 6)                                             \
+                COMPUTE_M_A128_HT(6, B_CUR, B_NXT, PREFETCH, early_odd);              \
+            if constexpr (kMSubtiles > 7)                                             \
+                COMPUTE_M_A128_HT(7, B_CUR, B_NXT, PREFETCH, early_odd);              \
         } while (0)
 
     // Two column-scale vectors fit in the final pair's dead B slot.
@@ -2686,33 +2711,34 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                      : "v"(matrixB_scale + column) : "memory");
     };
 
-    #define COMPUTE_K_PAIR_A128_HT(KT, B_CUR, B_ODD, B_NXT, PREFETCH, GROUP_BOUNDARY, G_IDX)           \
-        do {                                                                    \
-            /* Publish A for both halves, leaving the odd B in flight. */       \
-            wait_vmcnt_all_barrier_ht<kNFragments>();                           \
-            if constexpr (PREFETCH) LOAD_A_K128_HT((KT) + 2);                   \
-            if (!kFixedScale && !kFullRowMode && (GROUP_BOUNDARY)) {                                               \
-                RESCALE_GW(G_IDX);                                              \
-                wait_lgkmcnt_zero_ht();                                         \
-            }                                                                   \
-            COMPUTE_TILE_A128_HT((KT), B_CUR, B_NXT, PREFETCH);                 \
-            __builtin_amdgcn_sched_barrier(0);                                  \
-            if constexpr (!(PREFETCH)) {                                        \
-                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");                \
-            } else if (do_load_a0) {                                            \
+    #define COMPUTE_K_PAIR_A128_HT(KT, B_CUR, B_ODD, B_NXT, PREFETCH, GROUP_BOUNDARY, G_IDX)\
+        do {                                                                          \
+            /* Publish A for both halves, leaving the odd B in flight. */             \
+            wait_vmcnt_all_barrier_ht<kNFragments>();                                 \
+            if constexpr (PREFETCH) LOAD_A_K128_HT((KT) + 2);                         \
+            if (!kFixedScale && !kFullRowMode && (GROUP_BOUNDARY)) {                  \
+                RESCALE_GW(G_IDX);                                                    \
+                wait_lgkmcnt_zero_ht();                                               \
+            }                                                                         \
+            AOperandHT a_regs[kASlots];                                               \
+            COMPUTE_TILE_A128_HT((KT), B_CUR, B_NXT, PREFETCH, false);                \
+            __builtin_amdgcn_sched_barrier(0);                                        \
+            if constexpr (!(PREFETCH)) {                                              \
+                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");                      \
+            } else if (do_load_a0) {                                                  \
                 asm volatile("s_waitcnt vmcnt(%0)" :: "n"(kNFragments + 1) : "memory");\
-            } else {                                                            \
-                asm volatile("s_waitcnt vmcnt(%0)" :: "n"(kNFragments) : "memory");\
-            }                                                                   \
-            __builtin_amdgcn_sched_barrier(0);                                  \
-            if constexpr (kScalePrefetch && !(PREFETCH)) {                                   \
-                /* The last K pair no longer refills B_NXT. */                               \
-                _Pragma("unroll")                                                            \
-                for (int f = 0; f < kNFragments / 2; ++f) {                                      \
-                    issue_return_scale(f, B_NXT(f).i32x4);                                   \
-                }                                                                            \
-            }                                                                                \
-            COMPUTE_TILE_A128_HT((KT) + 1, B_ODD, B_CUR, PREFETCH);             \
+            } else {                                                                  \
+                asm volatile("s_waitcnt vmcnt(%0)" :: "n"(kNFragments) : "memory");   \
+            }                                                                         \
+            __builtin_amdgcn_sched_barrier(0);                                        \
+            if constexpr (kScalePrefetch && !(PREFETCH)) {                            \
+                /* The last K pair no longer refills B_NXT. */                        \
+                _Pragma("unroll")                                                     \
+                for (int f = 0; f < kNFragments / 2; ++f) {                           \
+                    issue_return_scale(f, B_NXT(f).i32x4);                            \
+                }                                                                     \
+            }                                                                         \
+            COMPUTE_TILE_A128_HT((KT) + 1, B_ODD, B_CUR, PREFETCH, true);             \
         } while (0)
 
     // =========================================================================
@@ -3036,7 +3062,19 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                         const int local_col = warp_id * 64 + f * kMmacCols +
                                               lane_group * kMmacVgprs;
                         uint32_t pk;
-                        if constexpr (kFp8Return) {
+                        if constexpr (kFp8Return && kPackedDynamicQuant && kBand64 &&
+                                      DG_MEGA_QUANT_NOCLAMP) {
+                            // Keep the row amax, reciprocal and conversion unchanged.
+                            // Each packed lane multiplies one value of the same row.
+                            FloatPair low = scaled[f][0];
+                            FloatPair high = scaled[f][1];
+                            const FloatPair multiplier{inv_u, inv_u};
+                            asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                                "v_pk_mul_f32 %1, %1, %2"
+                                : "+&v"(low), "+&v"(high) : "v"(multiplier));
+                            const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(low[0], low[1], 0u, false);
+                            pk = __builtin_hcu_cvt_pk_fp8_f32(high[0], high[1], lo, true);
+                        } else if constexpr (kFp8Return) {
                             float q[4];
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) {
