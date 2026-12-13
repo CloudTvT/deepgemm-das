@@ -2249,6 +2249,10 @@ void mega_moe_fp8_kernel_unified(
                                     decltype(row_tag)::value >= 96 && kALdsCap >= 64 * 768 &&
                                     kSiluResultElems * sizeof(hip_bfloat16) >=
                                         (kL2ScaleTableFloats + 64 * 20) * sizeof(float);
+                                // The pointers already address this M tile and tile_m
+                                // below is zero. FP8 scatter only needs the local bound.
+                                const uint32_t row_bound = kFp8Return
+                                    ? valid_m : l2_scheduler.get_num_tokens(expert_idx);
                                 gemm_ht_tile_bm128_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                          kHTGroupSize, decltype(row_tag)::value, decltype(n_tag)::value,
                                          BLOCK_K, decltype(waves_tag)::value, kIsInt8, true,
@@ -2264,7 +2268,7 @@ void mega_moe_fp8_kernel_unified(
                                          kInterleavedReturnScales ? kL2WideN : 0,
                                          kExternalAProducer>(
                                     matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
-                                    0, n_blk, valid_m, l2_output, l2_scheduler.get_num_tokens(expert_idx),
+                                    0, n_blk, valid_m, l2_output, row_bound,
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
                                     &smem_bar_count, &smem_bar_sense, static_cast<int32_t>(n_col_base),
                                     smem_dst_row_ptr, dst_ptr_lds,

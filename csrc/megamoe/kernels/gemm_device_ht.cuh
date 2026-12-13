@@ -3007,6 +3007,82 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         #pragma unroll
         for (int b = 0; b < kNumBands; ++b) {
             const int band_row_base = b * kBandRows;
+            if constexpr (kFp8Return && kBand64 && BLOCK_M == 128 &&
+                          kPackedScale && !kFixedScale && DG_MEGA_QUANT_NOCLAMP) {
+                // Make the two row reductions and reciprocals independent,
+                // then consume each set of scaled registers in the pack loop.
+                #pragma unroll
+                for (int sub = 0; sub < kBandSubtiles; sub += 2) {
+                    float amax[2] = {};
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int m = b * kBandSubtiles + sub + i;
+                        #pragma unroll
+                        for (int f = 0; f < kNFragments; ++f) {
+                            #pragma unroll
+                            for (int p = 0; p < 2; ++p) {
+                                const int j = p * 2;
+                                FloatPair pair{acc[m][f][j], acc[m][f][j + 1]};
+                                const FloatPair weights{col_scale[f][j], col_scale[f][j + 1]};
+                                // The accumulators have no consumers outside this
+                                // epilogue. Reuse their registers for the scaled values.
+                                asm("v_pk_mul_f32 %0, %0, %1" : "+&v"(pair) : "v"(weights));
+                                acc[m][f][j] = pair[0];
+                                acc[m][f][j + 1] = pair[1];
+                                amax[i] = fmaxf(amax[i], fmaxf(fabsf(pair[0]), fabsf(pair[1])));
+                            }
+                        }
+                    }
+                    // Each half-wave reduces one of the two M16 panels.
+                    // The first shuffle exchanges the other panel's local max.
+                    const bool owns_second = (lane_id & 32) != 0;
+                    const int owned = owns_second ? 1 : 0;
+                    const float send = owns_second ? amax[0] : amax[1];
+                    float peak = fmaxf(owns_second ? amax[1] : amax[0],
+                                       __shfl_xor(send, 32, 64));
+                    peak = fmaxf(peak, __shfl_xor(peak, 16, 64));
+                    const int owned_m = b * kBandSubtiles + sub + owned;
+                    const bool owned_valid =
+                        full_block_valid || owned_m * kMmacRows + lane_row < valid_rows;
+                    float owned_inv = 0.0f;
+                    if (owned_valid) {
+                        const float row_scale = SMEM_SCALE_ROW(owned_m)[0];
+                        owned_inv = (peak > 0.0f && row_scale != 0.0f)
+                            ? (row_scale >= 0.0f ? 448.0f : -448.0f) * __frcp_rn(peak) : 0.0f;
+                        asm volatile("" : "+v"(owned_inv));
+                        if ((lane_id & 16) == 0) {
+                            const int row = (sub + owned) * kMmacRows + lane_row;
+                            scale_lds[row * kScaleStride + warp_id] =
+                                peak * fabsf(row_scale) * (1.0f / 448.0f);
+                        }
+                    }
+                    const float peer_inv = __shfl_xor(owned_inv, 32, 64);
+                    const float inv[2] = {
+                        owns_second ? peer_inv : owned_inv,
+                        owns_second ? owned_inv : peer_inv
+                    };
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int m = b * kBandSubtiles + sub + i;
+                        if (full_block_valid || m * kMmacRows + lane_row < valid_rows) {
+                            const int row = (sub + i) * kMmacRows + lane_row;
+                            const FloatPair multiplier{inv[i], inv[i]};
+                            #pragma unroll
+                            for (int f = 0; f < kNFragments; ++f) {
+                                FloatPair low{acc[m][f][0], acc[m][f][1]};
+                                FloatPair high{acc[m][f][2], acc[m][f][3]};
+                                asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                                    "v_pk_mul_f32 %1, %1, %2"
+                                    : "+&v"(low), "+&v"(high) : "v"(multiplier));
+                                const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(low[0], low[1], 0u, false);
+                                const uint32_t pk = __builtin_hcu_cvt_pk_fp8_f32(high[0], high[1], lo, true);
+                                const int column = warp_id * 64 + f * kMmacCols + lane_group * kMmacVgprs;
+                                *reinterpret_cast<uint32_t*>(band_lds + band_offset(row, column)) = pk;
+                            }
+                        }
+                    }
+                }
+            } else {
             #pragma unroll
             for (int sub = 0; sub < kBandSubtiles; ++sub) {
                 const int m_loop = b * kBandSubtiles + sub;
@@ -3138,6 +3214,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                             band_lds + band_offset(lds_row, local_col)) = pk;
                     }
                 }
+            }
+
             }
 
             epi_barrier();
