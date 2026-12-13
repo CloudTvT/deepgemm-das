@@ -2671,7 +2671,13 @@ void mega_moe_fp8_kernel_unified(
     // pipeline eliminates flat_load + vmcnt(0) stalls and streams y via
     // nontemporal stores to avoid L2 write-allocate traffic.
     {
-        constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(hip_bfloat16);
+        // Two waves own disjoint half rows and each lane consumes an 8-byte FP8 vector.
+        constexpr bool kSplitFp8Combine = kFp8Return && kInterleavedReturnScales &&
+            kHidden % (2 * 64 * 8) == 0 && kHidden / (2 * 64) <= kWarpSizeLocal &&
+            kNumTotalWarps % 2 == 0;
+        constexpr uint32_t kWavesPerToken = kSplitFp8Combine ? 2 : 1;
+        constexpr uint32_t kCombineColumns = kHidden / kWavesPerToken;
+        constexpr uint32_t kNumHiddenBytes = kCombineColumns * sizeof(hip_bfloat16);
         constexpr uint32_t kNumChunkUint4 = kNumHiddenBytes / 16;
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / kWarpSizeLocal;
         constexpr uint32_t kNumBF16PerUint4 = 16 / sizeof(hip_bfloat16);
@@ -2688,12 +2694,15 @@ void mega_moe_fp8_kernel_unified(
                          : "v"(addr), "v"(val));
         };
 
-        for (int token_idx = sm_idx * kNumTotalWarps + static_cast<int>(warp_idx);
+        constexpr uint32_t kTokensPerBlock = kNumTotalWarps / kWavesPerToken;
+        constexpr uint32_t kFp8VecBytes = kSplitFp8Combine ? 8 : 16;
+        const uint32_t combine_col = (warp_idx % kWavesPerToken) * kCombineColumns;
+        for (int token_idx = sm_idx * kTokensPerBlock + warp_idx / kWavesPerToken;
              token_idx < num_tokens;
-             token_idx += kNumSMs * static_cast<int>(kNumTotalWarps)) {
+             token_idx += kNumSMs * kTokensPerBlock) {
 
             const uint64_t dst_addr0 =
-                reinterpret_cast<uint64_t>(y + static_cast<int64_t>(token_idx) * kHidden) +
+                reinterpret_cast<uint64_t>(y + static_cast<int64_t>(token_idx) * kHidden + combine_col) +
                 static_cast<uint64_t>(lane) * 16ull;
             constexpr uint64_t kStepBytes = static_cast<uint64_t>(kWarpSizeLocal) * 16ull;
 
@@ -2736,7 +2745,7 @@ void mega_moe_fp8_kernel_unified(
                 slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx);
             const uint64_t fallback_addr = return_row_base(
                 slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k)) +
-                static_cast<uint64_t>(lane) * 16ull;
+                static_cast<uint64_t>(lane) * kFp8VecBytes;
             float weights[kNumTopk];
             uint64_t src_addr[kNumTopk];
             #pragma unroll
@@ -2748,25 +2757,22 @@ void mega_moe_fp8_kernel_unified(
                 src_addr[k] = is_valid
                     ? return_row_base(
                           slices.combine_token_buffer.get_data_buffer(token_idx, k)) +
-                          static_cast<uint64_t>(lane) * 16ull
+                          static_cast<uint64_t>(lane) * kFp8VecBytes
                     : fallback_addr;
             }
 
             if constexpr (kUseInt8Combine) {
-                constexpr uint32_t kNumI8Vec4PerLane =
-                    kHidden / (16u * kWarpSizeLocal);  // 5 for 5120
-                constexpr uint32_t kNumCombineGroups = kHidden / 64u;  // 80
+                using vec2i = __attribute__((__vector_size__(8))) int32_t;
+                using ReturnVec = std::conditional_t<kSplitFp8Combine, vec2i, vec4i>;
+                constexpr uint32_t kNumI8Vec4PerLane = kCombineColumns / (kFp8VecBytes * kWarpSizeLocal);
+                constexpr uint32_t kNumCombineGroups = kCombineColumns / 64u;
+                constexpr uint32_t kGroupsPerChunk = kWarpSizeLocal * kFp8VecBytes / 64u;
                 static_assert(kNumCombineGroups <= 128u,
                               "INT8 combine supports up to 128 groups (8192 hidden)");
-                constexpr uint64_t kI8StepBytes =
-                    static_cast<uint64_t>(kWarpSizeLocal) * 16ull;  // 1024 B
-                constexpr uint64_t kDstStepBytes =
-                    static_cast<uint64_t>(kWarpSizeLocal) * 32ull;  // 2048 B
-
-                const uint64_t i8_dst_addr0 =
-                    reinterpret_cast<uint64_t>(
-                        y + static_cast<int64_t>(token_idx) * kHidden) +
-                    static_cast<uint64_t>(lane) * 32ull;
+                constexpr uint64_t kI8StepBytes = kWarpSizeLocal * kFp8VecBytes;
+                constexpr uint64_t kDstStepBytes = 2 * kI8StepBytes;
+                const uint64_t i8_dst_addr0 = dst_addr0 +
+                    static_cast<uint64_t>(lane) * (2 * kFp8VecBytes - 16);
                 auto scale_offset = [](uint32_t group) {
                     if constexpr (kInterleavedReturnScales) {
                         constexpr uint32_t kGroupsPerTile = kL2WideN / 64;
@@ -2795,10 +2801,11 @@ void mega_moe_fp8_kernel_unified(
                             ? return_row_base(
                                   slices.combine_token_buffer.get_data_buffer(token_idx, k))
                             : return_row_base(fallback_row_base);
-                        const auto low_addr = row_base + scale_offset(lane);
-                        asm volatile("global_load_dword %0, %1, off\n\t"
-                                     : "=v"(sf_lo[k])
-                                     : "v"(low_addr));
+                        const auto low_addr = row_base + scale_offset(combine_col / 64 + lane);
+                        if (!kSplitFp8Combine || lane < kNumCombineGroups)
+                            asm volatile("global_load_dword %0, %1, off\n\t"
+                                         : "=v"(sf_lo[k])
+                                         : "v"(low_addr));
                         if constexpr (kNumCombineGroups > kWarpSizeLocal) {
                             if (lane < kNumCombineGroups - kWarpSizeLocal) {
                                 asm volatile("global_load_dword %0, %1, off\n\t"
@@ -2809,24 +2816,26 @@ void mega_moe_fp8_kernel_unified(
                     }
                 }
 
-                auto issue_i8_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
-                    uint64_t off = static_cast<uint64_t>(j_idx) * kI8StepBytes;
+                auto issue_i8_loads = [&](uint32_t j_idx, ReturnVec (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                    uint64_t off = combine_col + static_cast<uint64_t>(j_idx) * kI8StepBytes;
                     if constexpr (kInterleavedReturnScales) {
-                        const uint32_t column = static_cast<uint32_t>(off) + lane * 16;
+                        const uint32_t column = static_cast<uint32_t>(off) + lane * kFp8VecBytes;
                         off += (column / kL2WideN) * kReturnScaleStride;
                     }
                     #pragma unroll
                     for (uint32_t k = 0; k < kNumTopk; ++k) {
-                        gload_vec4(src_addr[k] + off, buf[k]);
+                        if constexpr (kSplitFp8Combine)
+                            asm volatile("global_load_dwordx2 %0, %1, off\n\t"
+                                         : "=v"(buf[k]) : "v"(src_addr[k] + off));
+                        else
+                            gload_vec4(src_addr[k] + off, buf[k]);
                     }
                 };
-                auto accum_and_store_i8 = [&](uint32_t j_idx, const vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {
-                    float acc[16] = {};
-                    const uint32_t grp_in_wave = (lane >> 2);  // 0..15 within j_idx's 16 groups
-                    const bool high_bank = ((j_idx * 16u) + grp_in_wave) >= kWarpSizeLocal;
-                    const int src_sf_lane = static_cast<int>(
-                        high_bank ? ((j_idx * 16u + grp_in_wave) - kWarpSizeLocal)
-                                  : (j_idx * 16u + grp_in_wave));
+                auto accum_and_store_i8 = [&](uint32_t j_idx, const ReturnVec (&buf)[kNumTopk]) __attribute__((always_inline)) {
+                    float acc[kFp8VecBytes] = {};
+                    const uint32_t group_in_wave = j_idx * kGroupsPerChunk + lane / (64 / kFp8VecBytes);
+                    const bool high_bank = kNumCombineGroups > kWarpSizeLocal && group_in_wave >= kWarpSizeLocal;
+                    const int src_sf_lane = group_in_wave % kWarpSizeLocal;
                     #pragma unroll
                     for (uint32_t k = 0; k < kNumTopk; ++k) {
                         float eff_s = weights[k];
@@ -2835,7 +2844,7 @@ void mega_moe_fp8_kernel_unified(
                             eff_s *= shfl_sync(sf_src, src_sf_lane);
                         }
                         #pragma unroll
-                        for (uint32_t w = 0; w < 4; ++w) {
+                        for (uint32_t w = 0; w < kFp8VecBytes / 4; ++w) {
                             const int32_t word = buf[k][w];
                             if constexpr (kFp8Return) {
                                 using Pair = vec<float, 2>;
@@ -2883,16 +2892,17 @@ void mega_moe_fp8_kernel_unified(
                     for (uint32_t l = 0; l < 4; ++l) {
                         out0[l] = static_cast<int32_t>(
                             pack_bf16x2_ht(acc[l * 2], acc[l * 2 + 1]));
-                        out1[l] = static_cast<int32_t>(
-                            pack_bf16x2_ht(acc[8 + l * 2], acc[8 + l * 2 + 1]));
+                        if constexpr (!kSplitFp8Combine)
+                            out1[l] = static_cast<int32_t>(
+                                pack_bf16x2_ht(acc[8 + l * 2], acc[8 + l * 2 + 1]));
                     }
                     const uint64_t out_base =
                         i8_dst_addr0 + static_cast<uint64_t>(j_idx) * kDstStepBytes;
                     gstore_nt_vec4(out_base, out0);
-                    gstore_nt_vec4(out_base + 16ull, out1);
+                    if constexpr (!kSplitFp8Combine) gstore_nt_vec4(out_base + 16ull, out1);
                 };
 
-                vec4i buf0[kNumTopk], buf1[kNumTopk];
+                ReturnVec buf0[kNumTopk], buf1[kNumTopk];
                 issue_i8_loads(0, buf0);
 
                 uint32_t j = 0;
