@@ -1875,7 +1875,8 @@ void mega_moe_fp8_kernel_unified(
                         }
                     }
                     decode_pair32::quantize_decode_l1_rows<
-                        kIntermediateHidden, kNumThreads / kQuantLanes, 3, kL2Groups, kQuantLanes>(
+                        kIntermediateHidden, kNumThreads / kQuantLanes, 3, kL2Groups,
+                        kQuantLanes, false, kStaticFastMath>(
                         slices.l2_output_buffer.get_data_buffer<uint16_t>(0) +
                             static_cast<uint64_t>(stage_row) * kIntermediateHidden,
                         slices.l2_token_buffer.get_data_buffer<uint8_t>(m_idx),

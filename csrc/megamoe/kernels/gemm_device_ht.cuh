@@ -1604,76 +1604,124 @@ __device__ void gemm_ht_tile_bm128_bk64_silu_quant(
         }
 
         using FloatPair = vec<float, 2>;
-        #pragma unroll
-        for (int p = 0; p < kNFragments / 2; ++p) {
-            const int col = n_block_start + (my_frag_start + 2 * p) * kMmacCols +
-                            lane_group * kMmacVgprs;
-            const float4 gs = *reinterpret_cast<const float4*>(matrixB_scale + col);
-            const float4 us = *reinterpret_cast<const float4*>(matrixB_scale + col + kMmacCols);
-            const float gate_scale[4] = {gs.x, gs.y, gs.z, gs.w};
-            const float up_scale[4] = {us.x * inverse_unit, us.y * inverse_unit,
-                                       us.z * inverse_unit, us.w * inverse_unit};
-
+        auto compute_silu = [&](int m, int p, const float (&gate_scale)[4],
+                                const float (&up_scale)[4], float (&silu)[4]) __attribute__((always_inline)) {
+            const FloatPair rs{row_scale[m], row_scale[m]};
+            float g[4], u[4];
+            #pragma unroll
+            for (int i = 0; i < kMmacVgprs; i += 2) {
+                FloatPair gate{acc[m][2 * p][i], acc[m][2 * p][i + 1]};
+                FloatPair up{acc[m][2 * p + 1][i], acc[m][2 * p + 1][i + 1]};
+                const FloatPair gs_pair{gate_scale[i], gate_scale[i + 1]};
+                const FloatPair us_pair{up_scale[i], up_scale[i + 1]};
+                asm("v_pk_mul_f32 %0, %0, %2\n\t"
+                    "v_pk_mul_f32 %1, %1, %2\n\t"
+                    "v_pk_mul_f32 %0, %0, %3\n\t"
+                    "v_pk_mul_f32 %1, %1, %4"
+                    : "+&v"(gate), "+&v"(up) : "v"(rs), "v"(gs_pair), "v"(us_pair));
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    g[i + j] = fminf(gate[j], activation_clamp);
+                    u[i + j] = fminf(fmaxf(up[j], -up_limit), up_limit);
+                }
+            }
+            if (kStaticFastMath || __builtin_expect(fast_math_u, 1)) {
+                asm volatile("");
+                #pragma unroll
+                for (int i = 0; i < kMmacVgprs; ++i)
+                    silu[i] = (g[i] * __frcp_rn(1.0f + __expf(-g[i]))) * u[i];
+            } else {
+                asm volatile("");
+                #pragma unroll
+                for (int i = 0; i < kMmacVgprs; ++i)
+                    silu[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+            }
+        };
+        if constexpr (kStageFullRow && kStaticFastMath) {
+            float gate_scale[2][4], up_scale[2][4];
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int col = n_block_start + (my_frag_start + 2 * p) * kMmacCols +
+                                lane_group * kMmacVgprs;
+                const float4 gs = *reinterpret_cast<const float4*>(matrixB_scale + col);
+                const float4 us = *reinterpret_cast<const float4*>(matrixB_scale + col + kMmacCols);
+                gate_scale[p][0] = gs.x;
+                gate_scale[p][1] = gs.y;
+                gate_scale[p][2] = gs.z;
+                gate_scale[p][3] = gs.w;
+                up_scale[p][0] = us.x;
+                up_scale[p][1] = us.y;
+                up_scale[p][2] = us.z;
+                up_scale[p][3] = us.w;
+            }
             #pragma unroll
             for (int m = 0; m < kMSubtiles; ++m) {
-                if ((!kStageFullRow || m * kMmacRows >= kMinValidRows) &&
-                    m * kMmacRows >= valid_m_u) break;
-                const FloatPair rs{row_scale[m], row_scale[m]};
-                float g[4], u[4], silu[4];
+                if (m * kMmacRows >= kMinValidRows && m * kMmacRows >= valid_m_u)
+                    break;
+                if (row_ok[m]) {
+                    vec4_u32 packed;
+                    #pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                        float silu[4];
+                        compute_silu(m, p, gate_scale[p], up_scale[p], silu);
+                        const uint64_t group = pack_bf16x4_ht(silu[0], silu[1], silu[2], silu[3]);
+                        packed[2 * p] = static_cast<uint32_t>(group);
+                        packed[2 * p + 1] = static_cast<uint32_t>(group >> 32);
+                    }
+                    // Stage both fragments together per lane. The row quantizer
+                    // restores the original column order before publishing FP8.
+                    const int row = m_idx + m * kMmacRows + lane_row;
+                    const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
+                        2ull * (static_cast<uint64_t>(row) * ih + n_block_start / 2 +
+                                warp_id * kOutPerWarp + lane_group * 8);
+                    asm volatile("global_store_dwordx4 %0, %1, off"
+                                 :: "v"(address), "v"(packed));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < kNFragments / 2; ++p) {
+                const int col = n_block_start + (my_frag_start + 2 * p) * kMmacCols +
+                                lane_group * kMmacVgprs;
+                const float4 gs = *reinterpret_cast<const float4*>(matrixB_scale + col);
+                const float4 us = *reinterpret_cast<const float4*>(matrixB_scale + col + kMmacCols);
+                const float gate_scale[4] = {gs.x, gs.y, gs.z, gs.w};
+                const float up_scale[4] = {us.x * inverse_unit, us.y * inverse_unit,
+                                           us.z * inverse_unit, us.w * inverse_unit};
+
                 #pragma unroll
-                for (int i = 0; i < kMmacVgprs; i += 2) {
-                    FloatPair gate{acc[m][2 * p][i], acc[m][2 * p][i + 1]};
-                    FloatPair up{acc[m][2 * p + 1][i], acc[m][2 * p + 1][i + 1]};
-                    const FloatPair gs_pair{gate_scale[i], gate_scale[i + 1]};
-                    const FloatPair us_pair{up_scale[i], up_scale[i + 1]};
-                    asm("v_pk_mul_f32 %0, %0, %2\n\t"
-                        "v_pk_mul_f32 %1, %1, %2\n\t"
-                        "v_pk_mul_f32 %0, %0, %3\n\t"
-                        "v_pk_mul_f32 %1, %1, %4"
-                        : "+&v"(gate), "+&v"(up) : "v"(rs), "v"(gs_pair), "v"(us_pair));
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        g[i + j] = fminf(gate[j], activation_clamp);
-                        u[i + j] = fminf(fmaxf(up[j], -up_limit), up_limit);
-                    }
-                }
-                if (kStaticFastMath || __builtin_expect(fast_math_u, 1)) {
-                    asm volatile("");
-                    #pragma unroll
-                    for (int i = 0; i < kMmacVgprs; ++i)
-                        silu[i] = (g[i] * __frcp_rn(1.0f + __expf(-g[i]))) * u[i];
-                } else {
-                    asm volatile("");
-                    #pragma unroll
-                    for (int i = 0; i < kMmacVgprs; ++i)
-                        silu[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
-                }
-                if constexpr (kStageFullRow) {
-                    if (row_ok[m]) {
-                        const int row = m_idx + m * kMmacRows + lane_row;
-                        const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
-                            2ull * (static_cast<uint64_t>(row) * ih + n_block_start / 2 +
-                                    warp_id * kOutPerWarp + p * 16 + lane_group * 4);
-                        const uint64_t packed = pack_bf16x4_ht(silu[0], silu[1], silu[2], silu[3]);
-                        asm volatile("global_store_dwordx2 %0, %1, off"
-                                     :: "v"(address), "v"(packed));
-                    }
-                } else {
-                    const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(
-                        quant_clamp<false>(silu[0], 448.0f), quant_clamp<false>(silu[1], 448.0f), 0u, false);
-                    const uint32_t bytes = __builtin_hcu_cvt_pk_fp8_f32(
-                        quant_clamp<false>(silu[2], 448.0f), quant_clamp<false>(silu[3], 448.0f), lo, true);
-                    if (row_ok[m]) {
-                        const int row = m_idx + m * kMmacRows + lane_row;
-                        const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
-                            static_cast<uint64_t>(row) * ih + n_block_start / 2 + warp_id * kOutPerWarp + p * 16;
-                        vec4_u32 packed;
-                        packed[0] = bytes;
-                        packed[1] = __shfl(bytes, lane_id + 16);
-                        packed[2] = __shfl(bytes, lane_id + 32);
-                        packed[3] = __shfl(bytes, lane_id + 48);
-                        if (lane_id < 16)
-                            asm volatile("global_store_dwordx4 %0, %1, off" :: "v"(address), "v"(packed));
+                for (int m = 0; m < kMSubtiles; ++m) {
+                    if ((!kStageFullRow || m * kMmacRows >= kMinValidRows) &&
+                        m * kMmacRows >= valid_m_u) break;
+                    float silu[4];
+                    compute_silu(m, p, gate_scale, up_scale, silu);
+                    if constexpr (kStageFullRow) {
+                        if (row_ok[m]) {
+                            const int row = m_idx + m * kMmacRows + lane_row;
+                            const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
+                                2ull * (static_cast<uint64_t>(row) * ih + n_block_start / 2 +
+                                        warp_id * kOutPerWarp + p * 16 + lane_group * 4);
+                            const uint64_t packed = pack_bf16x4_ht(silu[0], silu[1], silu[2], silu[3]);
+                            asm volatile("global_store_dwordx2 %0, %1, off"
+                                         :: "v"(address), "v"(packed));
+                        }
+                    } else {
+                        const uint32_t lo = __builtin_hcu_cvt_pk_fp8_f32(
+                            quant_clamp<false>(silu[0], 448.0f), quant_clamp<false>(silu[1], 448.0f), 0u, false);
+                        const uint32_t bytes = __builtin_hcu_cvt_pk_fp8_f32(
+                            quant_clamp<false>(silu[2], 448.0f), quant_clamp<false>(silu[3], 448.0f), lo, true);
+                        if (row_ok[m]) {
+                            const int row = m_idx + m * kMmacRows + lane_row;
+                            const uint64_t address = reinterpret_cast<uint64_t>(l2_token_out) +
+                                static_cast<uint64_t>(row) * ih + n_block_start / 2 + warp_id * kOutPerWarp + p * 16;
+                            vec4_u32 packed;
+                            packed[0] = bytes;
+                            packed[1] = __shfl(bytes, lane_id + 16);
+                            packed[2] = __shfl(bytes, lane_id + 32);
+                            packed[3] = __shfl(bytes, lane_id + 48);
+                            if (lane_id < 16)
+                                asm volatile("global_store_dwordx4 %0, %1, off" :: "v"(address), "v"(packed));
+                        }
                     }
                 }
             }

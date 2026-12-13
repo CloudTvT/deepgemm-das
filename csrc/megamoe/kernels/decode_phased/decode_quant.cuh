@@ -33,7 +33,8 @@ __device__ __forceinline__ float decode_quant_clamp(float value, float limit) {
 // Waves  : rows processed in parallel per call
 // QuantMode: 0 -> qmax/amax, 1 -> rcpf(scale), 2 -> 1/scale, 3 -> amax/qmax
 template <uint32_t Width, uint32_t Waves = 16, uint32_t QuantMode = 0,
-          uint32_t ScaleStride = 1, uint32_t Lanes = kWarpSize, bool IsInt8 = false>
+          uint32_t ScaleStride = 1, uint32_t Lanes = kWarpSize, bool IsInt8 = false,
+          bool InterleavedPairs = false>
 __device__ __forceinline__ void quantize_decode_l1_rows(
     const uint16_t* activation, uint8_t* output, float* scales, uint32_t valid_rows,
     uint32_t first_row = UINT32_MAX) {
@@ -42,7 +43,10 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
     constexpr uint32_t vectors_per_lane = Width / (Lanes * columns_per_lane);
     constexpr float qmax = IsInt8 ? 127.0f : 448.0f;
     static_assert(Width % (Lanes * columns_per_lane) == 0);
+    static_assert(!InterleavedPairs || (!IsInt8 && Lanes % 4 == 0));
     const uint32_t lane = threadIdx.x % Lanes;
+    const uint32_t restored_lane =
+        (lane & ~3u) | ((lane & 1u) << 1) | ((lane & 2u) >> 1);
     const uint32_t initial_row = first_row == UINT32_MAX ? threadIdx.x / Lanes : first_row;
     for (uint32_t row = initial_row; row < valid_rows; row += Waves) {
         auto* values = reinterpret_cast<const Packed*>(activation + row * Width);
@@ -93,7 +97,17 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
                     packed[j / 2] |= static_cast<uint32_t>(__builtin_bit_cast(uint16_t, fp8)) << ((j % 2) * 16);
                 }
             }
-            quantized[lane + i * Lanes] = make_uint2(packed[0], packed[1]);
+            if constexpr (InterleavedPairs) {
+                // The low/high dwords hold four contiguous columns from
+                // distinct fragments. Pair adjacent lanes, then swap the
+                // two index bits to write the original FP8 order.
+                const bool odd = (lane & 1u) != 0;
+                const uint32_t peer = __shfl_xor(packed[odd ? 0 : 1], 1);
+                quantized[restored_lane + i * Lanes] = odd
+                    ? make_uint2(peer, packed[1]) : make_uint2(packed[0], peer);
+            } else {
+                quantized[lane + i * Lanes] = make_uint2(packed[0], packed[1]);
+            }
         }
     }
 }
