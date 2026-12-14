@@ -291,6 +291,79 @@ def _weight_shape_is_decode_capable(l1_weights, l2_weights) -> bool:
     }
 
 
+# ---------------------------------------------------------------------------
+# W4A8 MLS (gfx938 zero-grid-sync U1_OFFSET_BIN prefill) backend selection.
+#
+# Controlled by DG_W4A8_MLS ("1" = force ON, "0" = force OFF, unset = auto).
+# In auto mode on gfx938, MLS is enabled for supported shapes unless legacy
+# decode/plain overrides (W4A8_BM=16/32, W4A8_L1_LAYOUT=plain) or an explicit
+# small capacity hint via set_megamoe_w4a8_mls_max_tokens(<=threshold) are set.
+# Both transform_weights_for_mega_moe and SymmBuffer consult this exact same
+# predicate so weight packing and buffer allocation never disagree.
+# ---------------------------------------------------------------------------
+_W4A8_MLS_DEFAULT_THRESHOLD = 96
+_W4A8_MLS_MAX_TOKENS_HINT: Optional[int] = None
+
+
+def set_megamoe_w4a8_mls_max_tokens(num_max_tokens_per_rank: Optional[int]) -> None:
+    """Record per-rank capacity hint for W4A8 MLS vs legacy decode selection."""
+    global _W4A8_MLS_MAX_TOKENS_HINT
+    _W4A8_MLS_MAX_TOKENS_HINT = (
+        None if num_max_tokens_per_rank is None
+        else max(0, int(num_max_tokens_per_rank))
+    )
+
+
+def w4a8_mls_build_enabled(tile256: bool = True) -> bool:
+    if not tile256 or not _MEGA_EXT_AVAILABLE or not hasattr(_C, "w4a8_mls_launch"):
+        return False
+    if not _mega_arch_supported(("gfx938",)):
+        return False
+    env = os.environ.get("DG_W4A8_MLS")
+    if env is not None and env.strip() != "":
+        if env.strip() not in ("0", "1"):
+            raise ValueError(f"DG_W4A8_MLS must be 0 or 1, got {env!r}")
+        return env.strip() == "1"
+    if os.environ.get("W4A8_BM", "").strip() in ("16", "32"):
+        return False
+    if os.environ.get("W4A8_L1_LAYOUT", "").strip() == "plain":
+        return False
+    if _W4A8_MLS_MAX_TOKENS_HINT is not None:
+        try:
+            thr = int(os.environ.get("DG_W4A8_MLS_THRESHOLD", str(_W4A8_MLS_DEFAULT_THRESHOLD)))
+        except ValueError:
+            thr = _W4A8_MLS_DEFAULT_THRESHOLD
+        if _W4A8_MLS_MAX_TOKENS_HINT <= thr:
+            return False
+    return True
+
+
+def w4a8_mls_enabled_for_config(
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_ranks: int,
+) -> bool:
+    if not w4a8_mls_build_enabled(tile256=True):
+        return False
+    if (int(hidden), int(intermediate_hidden), int(num_topk)) not in (
+        (5120, 2304, 6),
+        (5120, 2304, 3),
+        (6144, 2048, 8),
+    ):
+        return False
+    if not (1 <= num_ranks <= 32 and num_experts > 0 and num_experts % num_ranks == 0):
+        return False
+    epr = num_experts // num_ranks
+    if not (1 <= epr <= 128 and num_experts <= 1024):
+        return False
+    if not (1 <= num_max_tokens_per_rank <= 131072):
+        return False
+    return True
+
+
 class SymmBuffer:
     """Symmetric buffer for MegaMoE (HIP IPC or HIP fabric peer memory).
 
@@ -324,6 +397,7 @@ class SymmBuffer:
         _w4a8_hang_fix_slot: bool = False,
     ):
         self._w4a8_hang_fix = None
+        self._w4a8_mls = None
         _require_mega_support(mode)
         if not _is_hip_backend():
             raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
@@ -390,6 +464,25 @@ class SymmBuffer:
         )
         if self.decode:
             _warn_decode_capacity(num_max_tokens_per_rank)
+
+        # On gfx938 with W4A8 MLS enabled, allocate only the compact 2-slot P2P
+        # ring + single-buffered local work pool (skipping the legacy 5.5 GB
+        # local buffer and dual-workspace duplication).
+        if (
+            mode == "w4a8"
+            and not _w4a8_hang_fix_slot
+            and w4a8_mls_enabled_for_config(
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                num_ranks=group.size(),
+            )
+        ):
+            from ._w4a8_mls import W4A8Mls
+            self._w4a8_mls = W4A8Mls(self, _C, peer_memory_mode)
+            return
 
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
@@ -515,6 +608,15 @@ class SymmBuffer:
                 self._w4a8_hang_fix = W4A8HangFix(self, _C)
 
     def destroy(self):
+        mls = getattr(self, "_w4a8_mls", None)
+        if mls is not None:
+            mls.destroy()
+            self._w4a8_mls = None
+            self.handle = None
+            self.buffer = None
+            self.local_buffer = None
+            self.group = None
+            return
         hang_fix = getattr(self, "_w4a8_hang_fix", None)
         if hang_fix is not None:
             hang_fix.destroy()
@@ -822,7 +924,28 @@ def transform_weights_for_mega_moe(
     """
     if mode in ("w4a8", "wfp4a8"):
         packed = _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
-        if mode != "wfp4a8" or not tile256:
+        if mode == "w4a8":
+            if (
+                w4a8_mls_build_enabled(tile256=tile256)
+                and isinstance(packed[0], tuple)
+                and isinstance(packed[1], tuple)
+            ):
+                l1_w, l1_sf = packed[0]
+                l2_w, l2_sf = packed[1]
+                weight_shapes = (tuple(l1_w.shape[1:]), tuple(l2_w.shape[1:]))
+                if (
+                    weight_shapes in (((4608, 2560), (5120, 1152)), ((4096, 3072), (6144, 1024)))
+                    and l1_w.is_cuda
+                    and l2_w.device == l1_w.device
+                    and l1_sf is not None
+                    and l2_sf is not None
+                ):
+                    w13_ob, w13s_ob, w2_ob, w2s_ob = _C.w4a8_mls_repack_weights(
+                        l1_w, l1_sf, l2_w, l2_sf
+                    )
+                    return (w13_ob, w13s_ob), (w2_ob, w2s_ob)
+            return packed
+        if not tile256:
             return packed
         packed8 = os.environ.get("DG_EXPERIMENT_WFP4A8_PACKED8")
         if packed8 == "0":
@@ -995,6 +1118,32 @@ def _w4a8_sf_div16_pair(l1_sf: torch.Tensor, l2_sf: torch.Tensor):
     return _w4a8_sf_div16(l1_sf), _w4a8_sf_div16(l2_sf)
 
 
+_W4A8_MLS_REPACK_CACHE: dict = {}
+_W4A8_MLS_REPACK_KEYS: list = []
+
+
+def _w4a8_mls_repack_cached(
+    l1_w: torch.Tensor, l1_sf: torch.Tensor,
+    l2_w: torch.Tensor, l2_sf: torch.Tensor,
+):
+    """Fallback one-time repack cache when 3D HIPC N32 weights are passed to MLS."""
+    key = (
+        l1_w.data_ptr(), -1 if l1_w.is_inference() else l1_w._version, tuple(l1_w.shape),
+        l1_sf.data_ptr(), -1 if l1_sf.is_inference() else l1_sf._version,
+        l2_w.data_ptr(), -1 if l2_w.is_inference() else l2_w._version, tuple(l2_w.shape),
+        l2_sf.data_ptr(), -1 if l2_sf.is_inference() else l2_sf._version,
+    )
+    cached = _W4A8_MLS_REPACK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    repacked = _C.w4a8_mls_repack_weights(l1_w, l1_sf, l2_w, l2_sf)
+    _W4A8_MLS_REPACK_CACHE[key] = repacked
+    _W4A8_MLS_REPACK_KEYS.append(key)
+    while len(_W4A8_MLS_REPACK_KEYS) > 4:
+        _W4A8_MLS_REPACK_CACHE.pop(_W4A8_MLS_REPACK_KEYS.pop(0), None)
+    return repacked
+
+
 def _w4a8_mega_moe(
     y: torch.Tensor,
     l1_weights,
@@ -1050,6 +1199,37 @@ def _w4a8_mega_moe(
     if l1_weights_sf is None or l2_weights_sf is None:
         raise ValueError(
             "weight scales required: pass (w, sf) tuples or *_sf kwargs"
+        )
+    mls = getattr(sym_buffer, "_w4a8_mls", None)
+    if mls is not None:
+        if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
+            raise ValueError("W4A8 MLS launch must match the buffer expert/topk configuration")
+        if l1_weights.dim() == 5 and l2_weights.dim() == 5:
+            mls.launch(
+                y, l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+                activation_clamp, fast_math,
+            )
+            return
+        if l1_weights.dim() == 3 and l2_weights.dim() == 3:
+            w13_ob, w13s_ob, w2_ob, w2s_ob = _w4a8_mls_repack_cached(
+                l1_weights, l1_weights_sf, l2_weights, l2_weights_sf
+            )
+            mls.launch(
+                y, w13_ob, w2_ob, w13s_ob, w2s_ob,
+                activation_clamp, fast_math,
+            )
+            return
+        raise ValueError(
+            "W4A8 MLS expects 5D U1_OFFSET_BIN or 3D HIPC N32 weights from "
+            "transform_weights_for_mega_moe(mode='w4a8')"
+        )
+
+    if l1_weights.dim() == 5 or l2_weights.dim() == 5:
+        raise RuntimeError(
+            "5D U1_OFFSET_BIN W4A8 weights were packed for W4A8 MLS, but this "
+            "SymmBuffer was built for the legacy HIPC N32 path. Make sure "
+            "DG_W4A8_MLS / W4A8_BM / set_megamoe_w4a8_mls_max_tokens match "
+            "between transform_weights_for_mega_moe and SymmBuffer creation."
         )
     if l1_weights.dim() != 3 or l2_weights.dim() != 3:
         raise ValueError(
@@ -1338,6 +1518,10 @@ def mega_moe_preprocess(
                 "with mode='w4a8'; writing INT8 activations into the W8A8 "
                 "buffer would silently feed FP8-scaled data to the kernel."
             )
+        mls = getattr(sym_buffer, "_w4a8_mls", None)
+        if mls is not None:
+            mls.preprocess(x_bf16, topk_idx, topk_weights, int(num_tokens))
+            return
         hang_fix = getattr(sym_buffer, "_w4a8_hang_fix", None)
         if hang_fix is not None:
             # Prepare waits for peer retirement before preprocessing overwrites
