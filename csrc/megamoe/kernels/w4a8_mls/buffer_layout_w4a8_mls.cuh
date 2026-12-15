@@ -14,10 +14,20 @@
 
 namespace deep_gemm::mega::w4a8_mls {
 
-static constexpr int kMaxRanks = 32;
-static constexpr int kMaxEPR   = 128;
-static constexpr int kMaxETot  = 1024;
+static constexpr int kMaxRanks   = 32;
+static constexpr int kMaxEPR     = 128;
+static constexpr int kMaxETot    = 1024;
+static constexpr int kMaxTopk    = 32;
 static constexpr int kBarrierTag = 1024;
+
+// Bit-packing for send_packed and l1_meta (uint32_t):
+//   bits [0..4]   : dst_k   in [0, 31]     (supports topk in [1, 32])
+//   bits [5..21]  : dst_tok in [0, 131071] (supports t_max <= 131072)
+//   bits [22..31] : dst_r   in [0, 1023]   (supports kMaxRanks = 32)
+static constexpr uint32_t kMetaKMask     = 31u;
+static constexpr uint32_t kMetaTokShift  = 5u;
+static constexpr uint32_t kMetaTokMask   = 0x1ffffu;
+static constexpr uint32_t kMetaRankShift = 22u;
 
 __host__ __device__ static inline uint64_t align256_u64(uint64_t v) {
     return (v + 255ull) & ~255ull;
@@ -118,7 +128,12 @@ struct CombineIpcOffsets {
         cur = align256_u64(cur + uint64_t(t_max) * topk * hidden * sizeof(int8_t));
         o.off_comb_sc = cur;
         cur = align256_u64(cur + uint64_t(t_max) * topk * n_blk_l2 * sizeof(float));
-        o.total_bytes = cur;
+        // Reserve Direct BF16 Combine space for PD-separated Decode capacities (t_max <= 256).
+        // For larger t_max (PD-colocated), INT8-Blk256 already occupies >= 2x of any T <= 128 BF16 payload.
+        const uint64_t bf16_decode_bytes = (t_max <= 256u)
+            ? align256_u64(uint64_t(t_max) * topk * hidden * sizeof(uint16_t))
+            : 0ull;
+        o.total_bytes = (cur > bf16_decode_bytes) ? cur : bf16_decode_bytes;
         return o;
     }
 };
@@ -151,6 +166,14 @@ struct alignas(256) LocalWorkHeader {
     float*    local_comb_sc;  // [max_pool * (H / 256)]
     uint32_t  max_blks;
     uint32_t  max_pool;
+    // Device-managed 2-slot P2P ring table (enables CUDA Graph capture & replay)
+    uint64_t               device_epoch;
+    uint8_t*               slot_my_u[2];
+    uint8_t* const*        slot_peers_u[2];
+    uint8_t* const*        slot_peers_c[2];
+    const uint8_t*         slot_my_c[2];
+    HangFixMailbox* const* peers_mb;
+    HangFixMailbox*        my_mb;
 };
 
 struct LocalWorkOffsets {

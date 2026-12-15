@@ -46,6 +46,51 @@ __device__ __forceinline__ void static_for(F&& f) {
 }
 
 // ============================================================================
+// Branch-free exact 32-bit unsigned fast division (Granlund-Montgomery):
+//   Exact for all x in [0, 2^32 - 1] and all d in [1, 2^31 - 1].
+//   Packs into 1 uint64_t (lo32 = mul, hi32 = s1 | (s2 << 8)) for SMEM load.
+// ============================================================================
+struct FastDivU32 {
+    uint32_t mul;
+    uint32_t shift_pack;  // lo8 = s1, bits [8..15] = s2
+
+    __host__ __device__ static inline FastDivU32 make(uint32_t d) {
+        FastDivU32 f{0u, 0u};
+        if (d <= 1u) return f;
+        if ((d & (d - 1u)) == 0u) {
+            uint32_t l = 0u;
+            uint32_t v = d;
+            while (v > 1u) { v >>= 1u; ++l; }
+            f.mul = 0u;
+            f.shift_pack = l << 8u;
+            return f;
+        }
+        uint32_t l = 0u;
+        uint32_t v = d - 1u;
+        while (v > 0u) { v >>= 1u; ++l; }
+        const uint64_t rem = (1ull << l) - uint64_t(d);
+        f.mul = static_cast<uint32_t>(((1ull << 32) * rem) / uint64_t(d) + 1ull);
+        f.shift_pack = 1u | ((l - 1u) << 8u);
+        return f;
+    }
+
+    __host__ __device__ inline uint64_t pack_u64() const {
+        return uint64_t(mul) | (uint64_t(shift_pack) << 32);
+    }
+
+    __host__ __device__ static inline FastDivU32 unpack_u64(uint64_t pk) {
+        return FastDivU32{uint32_t(pk), uint32_t(pk >> 32)};
+    }
+
+    __device__ __forceinline__ uint32_t div(uint32_t x) const {
+        const uint32_t t = __umulhi(x, mul);
+        const uint32_t s1 = shift_pack & 0xffu;
+        const uint32_t s2 = shift_pack >> 8u;
+        return (t + ((x - t) >> s1)) >> s2;
+    }
+};
+
+// ============================================================================
 // Synchronization, fences, and explicit scalar/vector memory helpers
 // ============================================================================
 __device__ __forceinline__ void s_bar() {
@@ -362,7 +407,7 @@ __device__ __forceinline__ uint32_t pack_f32x4_to_i8x4_sum(
 
 // ============================================================================
 // Core U1_OFFSET_BIN 2-VALU/N16 MLS GEMM K-Loop (BK = 64, 2-stage A LDS)
-//   - Works for BOTH L1 (K=5120 / 6144) and L2 (K=2304 / 2048)
+//   - Works for ANY K % 128 == 0 (both compile-time SIZE_K > 0 and runtime SIZE_K == 0)
 //   - Supports BM in {32, 64, 96, 128} (USE_64X32 for BM>=96; 64x16 for BM<=64)
 //   - Exact algebraic equivalence (0 ULP) with HIPC N32 via Cross-N Offset-Binary:
 //       byte B = 16*w_even + (w_odd + 8) in [-128, 127]
@@ -379,7 +424,8 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
     int lane_id,
     const int (&band_n32)[2],
     char* smem_a,
-    vec4_int (&acc)[BM / 16][4])
+    vec4_int (&acc)[BM / 16][4],
+    int runtime_k = SIZE_K)
 {
     constexpr int M_TILES = BM / 16;
     constexpr bool USE_64X32 = (BM >= 96);
@@ -387,8 +433,11 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
     constexpr int LOAD_ROWS = USE_64X32 ? 32 : 16;
     constexpr int LOAD_WAVES = BM / LOAD_ROWS; // 2 (BM32), 3 (BM96), 4 (BM64, BM128)
     constexpr bool ALL_WAVES_LOAD = (LOAD_WAVES == 4);
-    constexpr int NUM_STAGES = SIZE_K / 64;
-    static_assert((NUM_STAGES & 1) == 0, "NUM_STAGES must be even for 2x unrolled b_raw ping-pong");
+    if constexpr (SIZE_K > 0) {
+        static_assert(((SIZE_K / 64) & 1) == 0, "NUM_STAGES must be even for 2x unrolled b_raw ping-pong");
+    }
+    const int size_k = (SIZE_K > 0) ? SIZE_K : int(__builtin_hcu_readfirstlane(uint32_t(runtime_k)));
+    const int num_stages = (SIZE_K > 0) ? (SIZE_K / 64) : (size_k >> 6);
 
     matA = uniform_ptr(matA);
     matB = uniform_ptr(matB);
@@ -407,7 +456,7 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
     if (nm_filter < 0) nm_filter = 0;
     if (nm_filter > LOAD_ROWS) nm_filter = LOAD_ROWS;
     const int safe_row0 = (nm_filter >= LOAD_ROWS) ? 0 : my_row0;
-    const uint64_t a_wave_base = reinterpret_cast<uint64_t>(matA + int64_t(safe_row0) * SIZE_K);
+    const uint64_t a_wave_base = reinterpret_cast<uint64_t>(matA + int64_t(safe_row0) * size_k);
     const uint32_t a_ctrl_s = __builtin_hcu_readfirstlane(
         (USE_64X32 ? ((1u << 17) | (1u << 16)) : 0u) | (uint32_t(nm_filter) << 8));
     const uint32_t a_lds_wave = __builtin_hcu_readfirstlane(
@@ -426,7 +475,7 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
             const rsrc_t ar = {
                 int32_t(__builtin_hcu_readfirstlane(uint32_t(addr))),
                 int32_t(__builtin_hcu_readfirstlane(uint32_t((addr >> 32) & 0xffffull))),
-                SIZE_K, int32_t(a_ctrl_s)
+                size_k, int32_t(a_ctrl_s)
             };
             const uint32_t dst = a_lds_wave + uint32_t(stage & 1) * uint32_t(STAGE_BYTES);
             if constexpr (USE_64X32) mls_64x32_b8_t(ar, dst);
@@ -437,7 +486,7 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
                 const rsrc_t ar = {
                     int32_t(__builtin_hcu_readfirstlane(uint32_t(addr))),
                     int32_t(__builtin_hcu_readfirstlane(uint32_t((addr >> 32) & 0xffffull))),
-                    SIZE_K, int32_t(a_ctrl_s)
+                    size_k, int32_t(a_ctrl_s)
                 };
                 const uint32_t dst = a_lds_wave + uint32_t(stage & 1) * uint32_t(STAGE_BYTES);
                 if constexpr (USE_64X32) mls_64x32_b8_t(ar, dst);
@@ -478,7 +527,7 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
 
         asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
         __builtin_hcu_sched_barrier(0);
-        if (s + 1 < NUM_STAGES) {
+        if (s + 1 < num_stages) {
             load_a(s + 1);
             load_b_into(s + 1, nxt_b0);
         }
@@ -514,14 +563,14 @@ __device__ __forceinline__ void mls_gemm_kloop_ob(
             }
         });
 
-        if (s + 1 < NUM_STAGES) {
+        if (s + 1 < num_stages) {
             if constexpr (ALL_WAVES_LOAD) asm volatile("s_waitcnt vmcnt(2)\n\ts_barrier\n" ::: "memory");
             else                          asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n" ::: "memory");
         }
     };
 
     #pragma unroll 1
-    for (int s = 0; s < NUM_STAGES; s += 2) {
+    for (int s = 0; s < num_stages; s += 2) {
         run_stage(s,     b_raw_0, b_raw_1);
         run_stage(s + 1, b_raw_1, b_raw_0);
     }
