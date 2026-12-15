@@ -560,8 +560,6 @@ static void fp8_mega_moe_launch(
     // the L1 w6 weight with a trailing singleton dimension.
     const bool adjacent_gate_up = l1_dim == 7 && l1_sizes[6] == 1;
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
-    const char* fixed_scale_env = std::getenv("DG_MEGA_HT_FIXED_SCALE");
-    const bool fixed_scale_requested = fixed_scale_env != nullptr && std::atoi(fixed_scale_env) != 0;
     TORCH_CHECK(pair32_weights == (l2_dim == 7),
                 "MegaMoE L1 and L2 must both use pair32 for phased decode");
     TORCH_CHECK(!adjacent_gate_up || (!is_int8 && l2_dim == 6),
@@ -676,6 +674,25 @@ static void fp8_mega_moe_launch(
         num_experts_per_rank, num_ranks, \
         num_tokens, num_max_tokens_per_rank, \
         activation_clamp, fast_math
+
+#if !defined(DG_MEGA_SKIP_HT)
+    const char* fixed_scale_env = std::getenv("MEGAMOE_W8A8_FIXED_SCALE_ENABLE");
+    const bool fixed_scale_requested = fixed_scale_env && std::atoi(fixed_scale_env) != 0;
+    const char* combine_int8_env = std::getenv("MEGAMOE_W8A8_COMBINE_INT8_RETURN");
+    const bool combine_int8_requested = !combine_int8_env || std::atoi(combine_int8_env) != 0;
+
+    const int ht_lb = std::getenv("DG_MEGA_HT_LB")
+        ? std::atoi(std::getenv("DG_MEGA_HT_LB")) : 768;
+    const bool l1w12_ok =
+        (2 * intermediate_hidden) % 768 == 0 && intermediate_hidden % 384 == 0;
+    const bool ht_scale_layout = adjacent_gate_up && ht_lb == 768 && l1w12_ok &&
+        DG_MEGAMOE_DBUG == 0 && supports_ht_packed_return(hidden, intermediate_hidden);
+    const bool ht_wide_return_layout = hidden % 768 == 0 || hidden % 768 == 512;
+    const bool ht_full_row_layout = ht_scale_layout && ht_wide_return_layout &&
+        intermediate_hidden % 256 == 0 &&
+        static_cast<int64_t>(hidden) * kHTL2ScratchBlockM >=
+            static_cast<int64_t>(intermediate_hidden) * 128;
+#endif
 
     // ---- Config-selection token source (shared by family + tile) ---------
     //   tokens_all_ranks >= 0: exact cross-rank total from a caller-side
@@ -1050,10 +1067,6 @@ static void fp8_mega_moe_launch(
 
     // ---- Per-family GEMM config -----------------------------------------
 #if !defined(DG_MEGA_SKIP_HT)
-    // Launch bounds for BN=512 to reduce VGPR pressure (DG_MEGA_HT_LB:
-    // 768 = 12 warps default; 512/1024 env-only).
-    const int ht_lb = std::getenv("DG_MEGA_HT_LB")
-        ? std::atoi(std::getenv("DG_MEGA_HT_LB")) : 768;
     // HT GEMM tile: expected <= bm64_max_expected -> BM64, else BM128.
     // BM64 uses the V2 path (BM=64 tile through the proven BM128/BK64 GEMM
     // pipeline). The crossover is shape dependent; with the 12-wave L1 pass the
@@ -1099,12 +1112,9 @@ static void fp8_mega_moe_launch(
         ? (std::atoi(l2w12_env) != 0) : l2w12_default_on;
     // L2 side tiles exactly as either 6x768 + 512 (hidden % 768 == 512, V4.1)
     // or 8x768 (hidden % 768 == 0, hy4).
-    const bool l2w12_l2_ok = (hidden % 768 == 0) || (hidden % 768 == 512);
     // L1 side: the 768-column (12-warp) pass needs 2*ih % 768 == 0 and a 384
     // group; when only 2*ih % 512 == 0 holds (hy4: 2*ih = 4096) L1 keeps the
     // BN512 / 8-warp pass and only L2 widens (group stays 256).
-    const bool l1w12_ok =
-        (2 * intermediate_hidden) % 768 == 0 && intermediate_hidden % 384 == 0;
     const bool l1_bn512_ok =
         (2 * intermediate_hidden) % 512 == 0 && intermediate_hidden % 256 == 0;
     // Capacity gate, same policy as megamoe/patches/minimax_m31_support_20261104.patch:
@@ -1117,7 +1127,7 @@ static void fp8_mega_moe_launch(
         ? std::atoll(std::getenv("DG_MEGA_HT_L2W12_MIN_TOKENS"))
         : (l2_tiles_exactly ? 2048 : 0);
     if (block_m_ht == 128 && use_l2w12 && sel_tokens >= l2w12_min_tokens &&
-        l2w12_l2_ok && (l1w12_ok || l1_bn512_ok))
+        ht_wide_return_layout && (l1w12_ok || l1_bn512_ok))
         block_n_ht = 768;
     if (block_m_ht != 128 && block_m_ht != 64) block_n_ht = 256;
     // The pull/ring paths divide the pool capacity by BLOCK_M; the capacity
@@ -1248,34 +1258,30 @@ static void fp8_mega_moe_launch(
                                    : w16l2w16_default_on) &&
         (hidden % 1024 == 0);
 
-    const bool ht_fixed_scale_tile = ht_lb == 768 && l1w12_ok &&
-        (block_n_ht == 768 || (block_n_ht == 512 && use_w12p &&
-         !use_l1w16 && !use_w16_l2w12 && !use_w16_l2w16));
+    const bool ht_fixed_scale_tile = block_n_ht == 768 ||
+        (block_n_ht == 512 && use_w12p && !use_l1w16 && !use_w16_l2w12 && !use_w16_l2w16);
 
     // LL and HT BM64 keep dynamic activation scales with the same L1 packing.
     const bool fixed_scale = fixed_scale_requested && use_ht && block_m_ht == 128;
     TORCH_CHECK(!fixed_scale ||
-                (adjacent_gate_up && ht_fixed_scale_tile && DG_MEGAMOE_DBUG == 0 &&
-                 hidden % 1024 == 0 && hidden <= 8192 &&
-                 (block_n_ht == 512 || hidden % 768 == 0 || hidden % 768 == 512) &&
+                (ht_scale_layout && ht_fixed_scale_tile &&
+                 (block_n_ht == 512 || ht_wide_return_layout) &&
                  activation_clamp > 0.0f && std::isfinite(activation_clamp)),
-                "DG_MEGA_HT_FIXED_SCALE requires same-lane FP8 HT, "
-                "an INT8-scatter-compatible L2 width and a finite positive clamp");
+                "MEGAMOE_W8A8_FIXED_SCALE_ENABLE requires same-lane FP8 HT, "
+                "a supported L2 return layout and a finite positive clamp");
+    const bool packed_return_supported = !is_int8 && !use_decode_phased && adjacent_gate_up &&
+        DG_MEGAMOE_DBUG == 0 && supports_ht_packed_return(hidden, intermediate_hidden);
+    // All ranks choose the packed format from the same option and model
+    // geometry. The L1 scale policy and the local tile do not enter this choice.
+    const HTCombineReturn combine_return = packed_return_supported
+        ? (combine_int8_requested ? HTCombineReturn::Int8 : HTCombineReturn::Fp8)
+        : HTCombineReturn::Bf16;
 
-    const char* row_scale_env = std::getenv("DG_MEGA_HT_ROW_SCALE");
-    const bool full_row_scale = row_scale_env != nullptr && std::atoi(row_scale_env) != 0 &&
-        !fixed_scale && use_ht && block_m_ht == 128 && adjacent_gate_up &&
-        ht_fixed_scale_tile && block_n_ht == 768 && DG_MEGAMOE_DBUG == 0 &&
-        intermediate_hidden % 256 == 0 && hidden % 1024 == 0 && hidden <= 8192 &&
-        static_cast<int64_t>(hidden) * kHTL2ScratchBlockM >=
-            static_cast<int64_t>(intermediate_hidden) * block_m_ht &&
-        (hidden % 768 == 0 || hidden % 768 == 512);
-    const char* fp8_return_env = std::getenv("DG_MEGA_HT_FP8_RETURN");
-    const bool fp8_return = full_row_scale && fp8_return_env != nullptr &&
-                            std::atoi(fp8_return_env) != 0;
-    const char* l1_fast_math_env = std::getenv("DG_MEGA_HT_SPECIALIZE_FAST_MATH");
-    const bool l1_static_fast_math = fp8_return && fast_math &&
-        l1_fast_math_env != nullptr && std::atoi(l1_fast_math_env) != 0;
+    const bool full_row_scale = !fixed_scale && use_ht && block_m_ht == 128 &&
+        block_n_ht == 768 && ht_full_row_layout && combine_return != HTCombineReturn::Bf16;
+    const bool fp8_return = combine_return == HTCombineReturn::Fp8;
+    const bool row_int8_opt = full_row_scale && combine_return == HTCombineReturn::Int8;
+    const bool l1_static_fast_math = fast_math && (full_row_scale || fixed_scale);
 
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
@@ -1285,9 +1291,11 @@ static void fp8_mega_moe_launch(
     const size_t smem_bytes_ht =
         (expert_count_bytes <= ht_static_capacity ? 0 : expert_count_aligned);
 #else
+    constexpr auto combine_return = HTCombineReturn::Bf16;
     constexpr bool fixed_scale = false;
     constexpr bool full_row_scale = false;
     constexpr bool fp8_return = false;
+    constexpr bool row_int8_opt = false;
     constexpr bool l1_static_fast_math = false;
 #endif
 
@@ -1322,9 +1330,11 @@ static void fp8_mega_moe_launch(
         std::atoi(std::getenv("DG_MEGA_L1_PIPE")) : 4;
     const int l2_pipe_env = std::getenv("DG_MEGA_L2_PIPE") ?
         std::atoi(std::getenv("DG_MEGA_L2_PIPE")) : 4;
-    // Dynamic SMEM: expert table + the [BM x 256] L2 output staging tile.
+    // Dynamic SMEM: expert table and the L2 tile used by the LL scatter.
+    const size_t ll_output_row_bytes = combine_return == HTCombineReturn::Bf16
+        ? kLLPackedTileColumns * sizeof(hip_bfloat16) : kLLPackedRowStride * sizeof(float);
     const size_t smem_bytes_ll = expert_count_aligned
-        + static_cast<size_t>(block_m_tile) * 256 * sizeof(hip_bfloat16);
+        + static_cast<size_t>(block_m_tile) * ll_output_row_bytes;
 #endif
 
     // Resolved launch config for logging (family-specific fields unified).
@@ -1381,7 +1391,7 @@ static void fp8_mega_moe_launch(
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
                 "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
-                "fp8_return=%d specialized_fast_math=%d\n",
+                "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1404,7 +1414,11 @@ static void fp8_mega_moe_launch(
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
                 cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), static_cast<int>(fixed_scale),
-                static_cast<int>(full_row_scale), static_cast<int>(fp8_return), static_cast<int>(l1_static_fast_math));
+                static_cast<int>(full_row_scale), static_cast<int>(fp8_return),
+                static_cast<int>(l1_static_fast_math),
+                static_cast<int>(row_int8_opt),
+                combine_return == HTCombineReturn::Fp8 ? "fp8" :
+                combine_return == HTCombineReturn::Int8 ? "int8" : "off");
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1467,7 +1481,7 @@ static void fp8_mega_moe_launch(
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BM, 64, NUM_SMS, NDISP_SMS, \
             NTW, NMATH, 2, 2, BN, IS_INT8, EPR, NR, DG_MEGA_KRING, L1_BN, L2W, \
             GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, STATIC_FAST_MATH> \
-                <<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+                <<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
 
     #define LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN) \
         LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, false)
@@ -1487,18 +1501,38 @@ static void fp8_mega_moe_launch(
                                   (((BN) == 512 && (L2W) == 8) || \
                                    ((BN) == 768 && (L2W) == 12 && ((HIDDEN) % 768 == 0 || (HIDDEN) % 768 == 512)))) { \
                         if (fixed_scale) { \
-                            LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false); \
+                            if (fp8_return) { \
+                                if (l1_static_fast_math) { \
+                                    LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false, true, true); \
+                                } else { \
+                                    LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false, true); \
+                                } \
+                                break; \
+                            } \
+                            if (l1_static_fast_math) { \
+                                LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                    IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false, false, true); \
+                            } else { \
+                                LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                    IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false); \
+                            } \
                             break; \
                         } \
                         if constexpr ((BN) == 768 && (IH) % 256 == 0 && (HIDDEN) >= (IH)) { \
                             if (full_row_scale) { \
-                                if (l1_static_fast_math) { \
+                                if (fp8_return) { \
+                                    if (l1_static_fast_math) { \
+                                        LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                            IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true, true); \
+                                    } else { \
+                                        LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                            IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true); \
+                                    } \
+                                } else if (l1_static_fast_math) { \
                                     LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true, true); \
-                                } else if (fp8_return) { \
-                                    LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true); \
+                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, false, true); \
                                 } else { \
                                     LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
                                         IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true); \
@@ -1540,7 +1574,7 @@ static void fp8_mega_moe_launch(
             LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
@@ -1577,7 +1611,7 @@ static void fp8_mega_moe_launch(
     // BM=144/BK=64 (mult-of-16 M tiles >128): BN256, selectable launch bounds.
     // SMEM: NTW12 = ~57KB, NTW16 = ~62KB (amax scratch overlaid on silu_result).
     #define LAUNCH_BM144_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 144, 64, NUM_SMS, NDISP_SMS, NTW, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 144, 64, NUM_SMS, NDISP_SMS, NTW, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_BM144_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_BM144_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, true, EPR, NR), \
@@ -1590,7 +1624,7 @@ static void fp8_mega_moe_launch(
 
     // BM=160/BK=64: SMEM only fits NTW<=12 (a_lds 30KB + silu 15KB + ec 12KB).
     #define LAUNCH_BM160_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 160, 64, NUM_SMS, NDISP_SMS, NTW, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 160, 64, NUM_SMS, NDISP_SMS, NTW, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM160_K2(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_BM160_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, true, EPR, NR), \
@@ -1606,7 +1640,7 @@ static void fp8_mega_moe_launch(
     // = 64 VGPRs (the BM128 accumulator profile).  B is fetched once per
     // column set -- no panel duplication.  NTW=NMATH=16 (1024 threads).
     #define LAUNCH_BM256_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 256, 64, NUM_SMS, NDISP_SMS, 16, 16, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 1024, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 256, 64, NUM_SMS, NDISP_SMS, 16, 16, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 1024, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM256(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_BM256_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
@@ -1614,7 +1648,7 @@ static void fp8_mega_moe_launch(
 
     // 4-warp variant: BM=128/BK=64 with 4 math warps (kNFragments=4, matching reference)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 4, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 4, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
@@ -1806,14 +1840,14 @@ static void fp8_mega_moe_launch(
 
 #if !defined(DG_MEGA_SKIP_LL)
     #define LAUNCH_SPLIT_16W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 16, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 1024, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 16, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 1024, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_SPLIT_16W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_SPLIT_16W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, true, EPR, NR), \
             LAUNCH_SPLIT_16W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, false, EPR, NR))
 
     #define LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, IS_INT8, EPR, NR, ADJACENT) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 12, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING, 0, 0, 0, false, 0, ADJACENT><<<NUM_SMS, 768, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 12, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING, 0, 0, 0, false, 0, ADJACENT><<<NUM_SMS, 768, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_SPLIT_12W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
         do { \
             if (adjacent_gate_up) { \
@@ -1828,7 +1862,7 @@ static void fp8_mega_moe_launch(
         } while (0)
 
     #define LAUNCH_SPLIT_8W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 8, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 512, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr)
+        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 8, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 512, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_SPLIT_8W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_SPLIT_8W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, true, EPR, NR), \

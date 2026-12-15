@@ -1378,7 +1378,7 @@ def fp8_mega_moe(
     DG_MEGA_HT_THRESHOLD=192 capacity gate on the 8-rank shape) selects
     the HT family (BM64/BM128), below selects LL (BM16/32).  Selection
     is receiver-local: ranks may pick different families/tiles under
-    imbalanced loads.  Both families consume the same Marlin w6 weight
+    imbalanced loads. Both families consume the same Marlin w6 weight
     layout [E, K/64, N/16, 4, 16, 16] produced by
     ``transform_weights_for_mega_moe`` (a flat 3D view of the same
     storage is also accepted).
@@ -1388,6 +1388,13 @@ def fp8_mega_moe(
       - DG_MEGA_CFG_ALLGATHER=1: gathered automatically inside this call.
       - default: this rank's actual num_tokens (same as NV).
       - DG_MEGA_CFG_ACTUAL=0: num_max_tokens_per_rank (capacity upper bound).
+
+    Compatible W8A8 FP8 HT tiles default to full-row dynamic activation
+    quantization. Supported unified shapes default to INT8 combine returns
+    across LL and HT. MEGAMOE_W8A8_COMBINE_INT8_RETURN=1 selects INT8 and
+    an explicit 0 selects group-scaled FP8. MEGAMOE_W8A8_FIXED_SCALE_ENABLE=1
+    selects fixed L1 activation scaling on compatible HT tiles independently
+    of the combine return format.
 
     Args:
       y:               output [num_tokens, hidden] BF16
@@ -1400,7 +1407,8 @@ def fp8_mega_moe(
                        and num_topk are taken from it unless overridden
       activation_clamp: SwiGLU input clamp (default 10.0; inf = no clamp).
                        Gate is upper-clamped; up is clamped symmetrically.
-      fast_math:       use fast math (expf, fast_rcp)
+      fast_math:       use fast math (expf, fast_rcp), including the
+                       specialized SwiGLU path on compatible HT tiles
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
                        if False, use W8A8-FP8 (fp8 MMA + fp8 quant)
       l1_weights_sf:   per-channel scale [E_per_rank, 2*ih] FP32

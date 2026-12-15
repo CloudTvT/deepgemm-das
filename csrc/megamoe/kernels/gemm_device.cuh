@@ -1188,7 +1188,7 @@ template <int32_t N, int K, int32_t GROUP_SIZE = 128,
           int BLOCK_M = 16, int BLOCK_N = 256, int BLOCK_K = 64,
           int WARP_N = 16, int NUM_WARPS = 4,
           int32_t PIPE_STAGE_T = 2,
-          bool kIsInt8 = false>
+          bool kIsInt8 = false, bool kFloatOutput = false>
 __device__ void gemm_groupwise_tile(
     const char* __restrict__ matrixA,
     const char* __restrict__ matrixB,
@@ -1200,7 +1200,8 @@ __device__ void gemm_groupwise_tile(
     const int32_t M,
     const uint32_t math_warp_offset,
     const int32_t C_stride,
-    const float* __restrict__ smem_scale)
+    const float* __restrict__ smem_scale,
+    float* __restrict__ float_output = nullptr)
 {
     constexpr int N_TILES = N / BLOCK_N;
     constexpr int K_ITERS = K / BLOCK_K;
@@ -1396,12 +1397,26 @@ __device__ void gemm_groupwise_tile(
         }
     }
 
-    // Output: rC * last_group_scale (slot 0) * weight_scale -> BF16
+    // Leave full-precision values in LDS for the packed return epilogue.
     #pragma unroll
     for (int m = 0; m < M_TILES; ++m) {
-        if (ld_row + m * 16 < valid_m) {
-            const float s_last = smem_scale[(ld_row + m * 16) * kScaleStride];
+        const int row = ld_row + m * 16;
+        if (row < valid_m) {
+            const float s_last = smem_scale[row * kScaleStride];
             for (int n = 0; n < N_REPEAT; n++) {
+                if constexpr (kFloatOutput) {
+                    static_assert(!kIsInt8 && BLOCK_N == kLLPackedTileColumns && WARP_N == MMA_N);
+                    if (float_output != nullptr) {
+                        vec<float, MMA_C_REGS> scaled;
+                        #pragma unroll
+                        for (int i = 0; i < MMA_C_REGS; ++i)
+                            scaled[i] = (static_cast<float>(rC[m][n][i]) * s_last) * weight_scale[n][i];
+                        const int column = (n * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS;
+                        *reinterpret_cast<vec<float, MMA_C_REGS>*>(
+                            float_output + row * kLLPackedRowStride + column) = scaled;
+                        continue;
+                    }
+                }
                 vec4_bf16 st;
                 for (int32_t i = 0; i < MMA_C_REGS; i++) {
                     float r_st = static_cast<float>(rC[m][n][i])
@@ -1410,7 +1425,7 @@ __device__ void gemm_groupwise_tile(
                     hip_bfloat16 tmp = hip_bfloat16(r_st);
                     st[i] = reinterpret_cast<unsigned short&>(tmp);
                 }
-                int32_t st_lane_offset = (ld_row + m * 16) * C_stride + ld_col * MMA_C_REGS;
+                int32_t st_lane_offset = row * C_stride + ld_col * MMA_C_REGS;
                 vec4_bf16* p_st = reinterpret_cast<vec4_bf16*>(
                     cur_matrixC_warp_base + st_lane_offset + n * NUM_WARPS * MMA_N);
                 p_st[0] = st;

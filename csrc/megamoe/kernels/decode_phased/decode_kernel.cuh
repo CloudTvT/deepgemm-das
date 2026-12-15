@@ -286,7 +286,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
           bool kIsInt8 = false>
-__global__ __launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
+__global__ __attribute__((aligned(4096)))
+__launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
                               kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u)
 void mega_moe_fp8_kernel_decode_phased(
     hip_bfloat16* y, const char* l1_weights, const char* l2_weights,

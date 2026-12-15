@@ -251,6 +251,25 @@ __host__ __device__ static inline uint32_t constexpr_min(uint32_t a, uint32_t b)
     return a < b ? a : b;
 }
 
+constexpr uint32_t kReturnScaleStride = 64;
+constexpr uint32_t kReturnTileColumns = 768;
+constexpr uint32_t kLLPackedTileColumns = 256;
+// Padding shifts each row's aligned float4 stores to different LDS banks.
+constexpr uint32_t kLLPackedRowStride = kLLPackedTileColumns + 4;
+enum class HTCombineReturn { Bf16, Fp8, Int8 };
+
+__host__ __device__ static inline uint32_t packed_return_payload_padding(uint32_t column) {
+    return (column / kReturnTileColumns) * kReturnScaleStride;
+}
+
+__host__ __device__ static inline uint32_t packed_return_scale_offset(
+    uint32_t hidden, uint32_t group) {
+    constexpr uint32_t kGroupsPerTile = kReturnTileColumns / 64;
+    const uint32_t tile = group / kGroupsPerTile;
+    return constexpr_min(hidden, (tile + 1) * kReturnTileColumns) +
+        tile * kReturnScaleStride + (group % kGroupsPerTile) * sizeof(float);
+}
+
 // Group-wise quantization group size for SwiGLU output (post-L1 GEMM).
 // Each group of kGroupQuantSize elements in the K dimension of L2 GEMM
 // (i.e., the intermediate_hidden dimension) gets its own FP8 scale.
