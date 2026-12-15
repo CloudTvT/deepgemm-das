@@ -403,12 +403,12 @@ static void w4a8_mls_launch(
 
     // Decode mode selection:
     //   DG_W4A8_MLS_DECODE: -1=auto, 0=force prefill, 1=force Decode1W, 4=force Decode4W
-    //   DG_W4A8_MLS_DECODE_BF16: -1=auto (true iff t_max <= 128), 0=INT8-Blk256, 1=BF16
+    //   DG_W4A8_MLS_DECODE_BF16: -1=auto (true iff t_max <= 256), 0=INT8-Blk256, 1=BF16
     const int decode_mode = mls_env_int("DG_W4A8_MLS_DECODE", -1);
     const int bf16_ovr    = mls_env_int("DG_W4A8_MLS_DECODE_BF16", -1);
     const bool use_bf16   = (decode_mode == 0)
                           ? false
-                          : ((bf16_ovr >= 0) ? (bf16_ovr != 0) : (t_max <= 128));
+                          : ((bf16_ovr >= 0) ? (bf16_ovr != 0) : (t_max <= 256));
     const bool use_decode = (decode_mode > 0) ||
                             ((decode_mode < 0) &&
                              (use_bf16 || (T <= 128 && int64_t(T) * num_topk < 16ll * epr)));
