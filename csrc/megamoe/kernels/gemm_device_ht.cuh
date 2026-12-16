@@ -2988,8 +2988,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         if (combine_return != HTCombineReturn::Bf16) {
             // Each wave already owns an entire 64-column return group.
             // Reduce its peak and write from accumulators without BF16 scratch.
-            const bool fp8 = combine_return == HTCombineReturn::Fp8;
-            const float qmax = fp8 ? 448.0f : 127.0f;
+            constexpr float qmax = 127.0f;
             const int first_column = n_block_start + warp_id * 64;
             const uint32_t scale_offset = packed_return_scale_offset(N, first_column / 64);
             const uint32_t return_column = first_column + packed_return_payload_padding(first_column);
@@ -3017,7 +3016,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     for (int f = 0; f < kNFragments; ++f) {
                         const uint32_t packed = pack_ht_return_four(
                             acc[m][f][0] * inverse, acc[m][f][1] * inverse,
-                            acc[m][f][2] * inverse, acc[m][f][3] * inverse, fp8);
+                            acc[m][f][2] * inverse, acc[m][f][3] * inverse);
                         const uint32_t offset = return_column + f * kMmacCols + lane_group * kMmacVgprs;
                         *reinterpret_cast<uint32_t*>(dst + offset) = packed;
                     }

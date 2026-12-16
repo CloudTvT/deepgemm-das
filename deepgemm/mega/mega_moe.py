@@ -905,14 +905,14 @@ def transform_weights_for_mega_moe(
     SymmBuffer that was created first). Without a hint, FP8 assumes a capacity
     of 256, and INT8 retains W6 unless decode is explicitly enabled.
 
-    FP8 unified L1 defaults to 16-channel gate/up interleaving when all
-    selected L1 tiles preserve the fragment pairs. The packed L1 tensor
-    carries a trailing singleton layout tag. Pass
-    ``l1_gate_up_same_lane=False`` to select granularity 8. L2 uses ordinary w6.
+    FP8 unified L1 uses the weight layout compiled for its shape. The
+    same-lane layout interleaves 16 gate/up channels and carries a trailing
+    singleton layout tag. L2 uses ordinary w6.
 
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
+      l1_gate_up_same_lane: optional assertion of the compiled FP8 layout.
 
     ``mode="w4a8"`` switches to the W4A8 pack (u4 -> HIPC N32, no Marlin w6)
     and returns the same ``((w, sf), (w, sf))`` shape.
@@ -1005,12 +1005,17 @@ def transform_weights_for_mega_moe(
     )
 
     fp8_weights = l1_weights.dtype == torch.float8_e4m3fn and l2_weights.dtype == torch.float8_e4m3fn
-    if l1_gate_up_same_lane is None:
-        can_pack_same_lane = getattr(_C, "_can_pack_fp8_unified_same_lane", None)
-        l1_gate_up_same_lane = bool(
-            fp8_weights and not use_decode_pack and can_pack_same_lane
-            and can_pack_same_lane(l1_weights.size(1), l1_weights.size(2))
-        )
+    can_pack_same_lane = getattr(_C, "_can_pack_fp8_unified_same_lane", None)
+    if fp8_weights and not use_decode_pack and can_pack_same_lane is not None:
+        compiled_same_lane = can_pack_same_lane(l1_weights.size(1), l1_weights.size(2))
+        if l1_gate_up_same_lane is not None and l1_gate_up_same_lane != compiled_same_lane:
+            raise ValueError(
+                f"FP8 unified L1 uses l1_gate_up_same_lane={compiled_same_lane} for this shape. "
+                "Omit l1_gate_up_same_lane to use the compiled layout."
+            )
+        l1_gate_up_same_lane = compiled_same_lane
+    elif l1_gate_up_same_lane is None:
+        l1_gate_up_same_lane = False
 
     if l1_gate_up_same_lane:
         if not fp8_weights:
@@ -1378,10 +1383,9 @@ def fp8_mega_moe(
     DG_MEGA_HT_THRESHOLD=192 capacity gate on the 8-rank shape) selects
     the HT family (BM64/BM128), below selects LL (BM16/32).  Selection
     is receiver-local: ranks may pick different families/tiles under
-    imbalanced loads. Both families consume the same Marlin w6 weight
-    layout [E, K/64, N/16, 4, 16, 16] produced by
-    ``transform_weights_for_mega_moe`` (a flat 3D view of the same
-    storage is also accepted).
+    imbalanced loads. Both families use the same per-shape weight layout.
+    Pack the original weights with ``transform_weights_for_mega_moe``.
+    Same-lane FP8 L1 weights must keep the trailing singleton layout tag.
 
     Config-selection token source (for expected tokens/expert):
       - tokens_all_ranks >= 0: exact cross-rank token total (explicit).
@@ -1389,20 +1393,17 @@ def fp8_mega_moe(
       - default: this rank's actual num_tokens (same as NV).
       - DG_MEGA_CFG_ACTUAL=0: num_max_tokens_per_rank (capacity upper bound).
 
-    Compatible W8A8 FP8 HT tiles default to full-row dynamic activation
-    quantization. Supported unified shapes default to INT8 combine returns
-    across LL and HT. MEGAMOE_W8A8_COMBINE_INT8_RETURN=1 selects INT8 and
-    an explicit 0 selects group-scaled FP8. MEGAMOE_W8A8_FIXED_SCALE_ENABLE=1
-    selects fixed L1 activation scaling on compatible HT tiles independently
-    of the combine return format.
+    Compatible W8A8 FP8 HT tiles use full-row dynamic activation
+    quantization. LL uses dynamic group scales. Supported unified FP8
+    shapes return INT8 combine data across LL and HT. Requesting fixed L1 scales via
+    MEGAMOE_W8A8_FIXED_SCALE_ENABLE=1 or FP8 return via
+    MEGAMOE_W8A8_COMBINE_INT8_RETURN=0 emits a warning.
 
     Args:
       y:               output [num_tokens, hidden] BF16
-      l1_weights:      gate/up projection -- (w6, sf) tuple from
-                       transform_weights_for_mega_moe, or a bare w6
-                       [E, K/64, N/16, 4, 16, 16] tensor (then pass
-                       l1_weights_sf explicitly)
-      l2_weights:      down projection -- same convention as l1_weights
+      l1_weights:      packed gate/up projection from transform_weights_for_mega_moe.
+                       Pass a (weight, scale) tuple or supply l1_weights_sf explicitly.
+      l2_weights:      packed down projection and its scales, using the same argument convention.
       sym_buffer:      SymmBuffer (HIP IPC symmetric buffer); num_experts
                        and num_topk are taken from it unless overridden
       activation_clamp: SwiGLU input clamp (default 10.0; inf = no clamp).

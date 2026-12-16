@@ -68,13 +68,7 @@ static __device__ __forceinline__ float quant_clamp(float x, float qmax) {
 
 #if defined(__gfx938__)
 static __device__ __forceinline__ uint32_t pack_ht_return_four(
-    float v0, float v1, float v2, float v3, bool fp8) {
-    if (fp8) {
-        const uint32_t low = __builtin_hcu_cvt_pk_fp8_f32(
-            quant_clamp<false>(v0, 448.0f), quant_clamp<false>(v1, 448.0f), 0u, false);
-        return __builtin_hcu_cvt_pk_fp8_f32(
-            quant_clamp<false>(v2, 448.0f), quant_clamp<false>(v3, 448.0f), low, true);
-    }
+    float v0, float v1, float v2, float v3) {
     const uint32_t q0 = static_cast<uint8_t>(fp32_to_int8(v0));
     const uint32_t q1 = static_cast<uint8_t>(fp32_to_int8(v1));
     const uint32_t q2 = static_cast<uint8_t>(fp32_to_int8(v2));

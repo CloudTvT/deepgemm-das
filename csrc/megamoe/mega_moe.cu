@@ -348,6 +348,11 @@ static void set_mega_moe_peer_ptrs(
 // Buffer size calculation
 // ============================================================================
 
+// L2 uses six wide tiles plus a narrow tail on the V4.1 geometry.
+constexpr bool ht_uses_wide_l2(uint32_t hidden, uint32_t intermediate) {
+    return hidden % 768 == 512 && (intermediate % 384 == 0 || intermediate % 256 == 0);
+}
+
 // L1 ring-buffer enable policy, host side. Every call site that derives the
 // local-buffer layout must go through this so sizing and launch always agree.
 // Env overrides (testing knobs):
@@ -613,6 +618,11 @@ static void fp8_mega_moe_launch(
                 " num_tokens=", num_tokens, " num_experts=", num_experts,
                 " num_ranks=", num_ranks);
 
+    if (!pair32_weights && !is_int8) {
+        TORCH_CHECK(adjacent_gate_up == unified_fp8_l1_uses_same_lane(ih2, hidden),
+                    "FP8 unified L1 weight layout does not match this shape's compiled kernel. "
+                    "Repack the original weights with transform_weights_for_mega_moe.");
+    }
     if (adjacent_gate_up) {
         TORCH_CHECK(l1_weights.is_contiguous() && hidden % 64 == 0 &&
                     ih2 % 256 == 0 && l1_sizes[1] == hidden / 64 &&
@@ -675,23 +685,23 @@ static void fp8_mega_moe_launch(
         num_tokens, num_max_tokens_per_rank, \
         activation_clamp, fast_math
 
-#if !defined(DG_MEGA_SKIP_HT)
     const char* fixed_scale_env = std::getenv("MEGAMOE_W8A8_FIXED_SCALE_ENABLE");
-    const bool fixed_scale_requested = fixed_scale_env && std::atoi(fixed_scale_env) != 0;
+    if (fixed_scale_env && std::atoi(fixed_scale_env) != 0) {
+        TORCH_WARN_ONCE("MEGAMOE_W8A8_FIXED_SCALE_ENABLE is ignored; unified MegaMoE uses dynamic L1 scales.");
+    }
     const char* combine_int8_env = std::getenv("MEGAMOE_W8A8_COMBINE_INT8_RETURN");
-    const bool combine_int8_requested = !combine_int8_env || std::atoi(combine_int8_env) != 0;
+    if (combine_int8_env && std::atoi(combine_int8_env) == 0) {
+        TORCH_WARN_ONCE("MEGAMOE_W8A8_COMBINE_INT8_RETURN=0 is ignored; FP8 combine returns are not compiled.");
+    }
+    const bool packed_return_supported = !is_int8 && adjacent_gate_up &&
+        DG_MEGAMOE_DBUG == 0 &&
+        supports_ht_packed_return(hidden, intermediate_hidden);
+    const auto combine_return = packed_return_supported ? HTCombineReturn::Int8 : HTCombineReturn::Bf16;
 
-    const int ht_lb = std::getenv("DG_MEGA_HT_LB")
-        ? std::atoi(std::getenv("DG_MEGA_HT_LB")) : 768;
+#if !defined(DG_MEGA_SKIP_HT)
+    constexpr int ht_lb = 768;
     const bool l1w12_ok =
         (2 * intermediate_hidden) % 768 == 0 && intermediate_hidden % 384 == 0;
-    const bool ht_scale_layout = adjacent_gate_up && ht_lb == 768 && l1w12_ok &&
-        DG_MEGAMOE_DBUG == 0 && supports_ht_packed_return(hidden, intermediate_hidden);
-    const bool ht_wide_return_layout = hidden % 768 == 0 || hidden % 768 == 512;
-    const bool ht_full_row_layout = ht_scale_layout && ht_wide_return_layout &&
-        intermediate_hidden % 256 == 0 &&
-        static_cast<int64_t>(hidden) * kHTL2ScratchBlockM >=
-            static_cast<int64_t>(intermediate_hidden) * 128;
 #endif
 
     // ---- Config-selection token source (shared by family + tile) ---------
@@ -973,9 +983,14 @@ static void fp8_mega_moe_launch(
     // stay on the heavy-shape tables.
     const bool light_shape =
         static_cast<int64_t>(hidden) * intermediate_hidden <= 5120LL * 2304;
+    const char* dispatch_env = std::getenv("DG_MEGA_NDISP_SMS");
+    if (dispatch_env && std::atoi(dispatch_env) == 8) {
+        TORCH_WARN_ONCE("DG_MEGA_NDISP_SMS=8 is ignored; using automatic dispatch SM selection.");
+        dispatch_env = nullptr;
+    }
     int n_disp_sms;
-    if (std::getenv("DG_MEGA_NDISP_SMS")) {
-        n_disp_sms = std::atoi(std::getenv("DG_MEGA_NDISP_SMS"));
+    if (dispatch_env) {
+        n_disp_sms = std::atoi(dispatch_env);
     } else if (use_ht) {
         // 72-CU sweep (8-card, fused L1 + groupwise L2, kineto timing):
         //   >=2048 tokens: ndisp=4 wins; <2048: ndisp=8 wins at 1024.
@@ -1060,7 +1075,7 @@ static void fp8_mega_moe_launch(
     // The table above was tuned for the 8/12-wave GEMM, where more dispatch
     // blocks steal consumer throughput; with 1024-thread blocks the dispatch
     // phase is proportionally cheaper, so 6 wins.  Env still overrides.
-    if (std::getenv("DG_MEGA_NDISP_SMS") == nullptr && use_ht &&
+    if (!dispatch_env && use_ht &&
         num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) {
         n_disp_sms = 6;
     }
@@ -1089,47 +1104,11 @@ static void fp8_mega_moe_launch(
     // the normal expected-based selection.
     if (num_tokens == 0 && std::getenv("DG_MEGA_HT_BM_EMPTY"))
         block_m_ht = std::atoi(std::getenv("DG_MEGA_HT_BM_EMPTY"));
-    // BN512 default for BM64/BM128; BN256 for the env-only BM144/160/256.
-    int block_n_ht = std::getenv("DG_MEGA_HT_BN")
-        ? std::atoi(std::getenv("DG_MEGA_HT_BN")) : 512;
-    // L2-W12X: BN768 + 12 math warps for the L2 groupwise GEMM.  Two layouts:
-    //   V4.1 (hidden 5120 = 6x768 + 512, 2*ih 4608 % 768 == 0):
-    //     L1 also runs the 768-column / 12-warp W12-P pass.
-    //   hy4  (hidden 6144 = 8x768 exactly, 2*ih 4096 % 768 != 0):
-    //     L1 stays BN512 / 8 warps, only the L2 GEMM widens to 768 / 12 warps.
-    // DG_MEGA_HT_L2W12=0 falls back to the BN512 / 8-warp L2 for A/B.
-    const char* l2w12_env = std::getenv("DG_MEGA_HT_L2W12");
-    // hy4 is the shape whose default kernel path is W16 (see use_l1w16 below),
-    // so its other widening knobs must stay off unless asked for explicitly.
-    const bool is_hy4_shape = (num_topk == 8 && hidden == 6144 &&
-                               intermediate_hidden == 2048);
-    // L2-W12X stays OFF for hy4 by default: the exact-tiling 6144 = 8x768 shape
-    // measured neutral to negative here, and switching block_n_ht to 768 would
-    // bypass W16 entirely.  DG_MEGA_HT_L2W12=1 turns it on for A/B.  V4.1
-    // (hidden % 768 == 512) keeps its tuned default-on behaviour.
-    const bool l2w12_default_on = !is_hy4_shape && (hidden % 768 == 512);
-    const bool use_l2w12 = (l2w12_env != nullptr)
-        ? (std::atoi(l2w12_env) != 0) : l2w12_default_on;
-    // L2 side tiles exactly as either 6x768 + 512 (hidden % 768 == 512, V4.1)
-    // or 8x768 (hidden % 768 == 0, hy4).
-    // L1 side: the 768-column (12-warp) pass needs 2*ih % 768 == 0 and a 384
-    // group; when only 2*ih % 512 == 0 holds (hy4: 2*ih = 4096) L1 keeps the
-    // BN512 / 8-warp pass and only L2 widens (group stays 256).
-    const bool l1_bn512_ok =
-        (2 * intermediate_hidden) % 512 == 0 && intermediate_hidden % 256 == 0;
-    // Capacity gate, same policy as megamoe/patches/minimax_m31_support_20261104.patch:
-    // the exactly-tiling shapes measured 1.1-1.5% faster from 2048 tokens/rank
-    // up but 2.6% / 4.2% slower at 1024 / 512 (few M-blocks per expert, so
-    // eight 768-wide tiles idle more warps than twelve 512-wide ones).
-    // DG_MEGA_HT_L2W12_MIN_TOKENS=0 forces it on everywhere for A/B.
-    const bool l2_tiles_exactly = (hidden % 768 == 0);
-    const int64_t l2w12_min_tokens = std::getenv("DG_MEGA_HT_L2W12_MIN_TOKENS")
-        ? std::atoll(std::getenv("DG_MEGA_HT_L2W12_MIN_TOKENS"))
-        : (l2_tiles_exactly ? 2048 : 0);
-    if (block_m_ht == 128 && use_l2w12 && sel_tokens >= l2w12_min_tokens &&
-        ht_wide_return_layout && (l1w12_ok || l1_bn512_ok))
-        block_n_ht = 768;
-    if (block_m_ht != 128 && block_m_ht != 64) block_n_ht = 256;
+    // The 768-column L1 tile is preferred wherever it covers the full
+    // intermediate width. Widen L2 on the tuned split-tail geometry.
+    const bool use_l2w12 = block_m_ht == 128 && ht_uses_wide_l2(hidden, intermediate_hidden);
+    const int block_n_ht = use_l2w12 ? 768 : 512;
+    const bool is_hy4_shape = num_topk == 8 && hidden == 6144 && intermediate_hidden == 2048;
     // The pull/ring paths divide the pool capacity by BLOCK_M; the capacity
     // is aligned to the candidate-BM LCM, so catch env-chosen tiles that fall
     // outside it here instead of silently truncating in-kernel.
@@ -1141,30 +1120,6 @@ static void fp8_mega_moe_launch(
                 get_l1_ring_pool_tokens(num_sms),
                 " num_sms=", num_sms,
                 ring_decode_ctx());
-    // 4-warp GEMM mode (DG_MEGA_HT_4W), BM128/BK64/BN256 only.
-    bool use_4warp_gemm = std::getenv("DG_MEGA_HT_4W") &&
-        std::atoi(std::getenv("DG_MEGA_HT_4W")) != 0;
-    if (block_m_ht != 128 || block_n_ht != 256) use_4warp_gemm = false;
-    // W12-P (ht_gemm_12wave_plan.md §3, single-pass form): the L1 fused GEMM
-    // runs all 12 warps over a 768-column window (kNFragments = 768/(12*16) = 4,
-    // so each wave keeps the proven acc[8][4] shape and acc VGPR count), while
-    // the L2 groupwise GEMM keeps BN512 with 8 math warps + 4 mirror warps.
-    // The quant group becomes kL1BlockN/2 = 384 columns: still a multiple of
-    // kGroupQuantSize=128, K_IN_ITERS = 384/64 = 6 (even) and l2_sf rows keep
-    // their 18-float allocation (6 used).  Needs the 768-thread (12W) launch
-    // bound; instantiated for every kept dispatch count {2,4,6} (BM128 and
-    // BM64) and default-on for all of them.  Shapes whose 2*IH does not tile
-    // by 768
-    // automatically fall back to the BN512/8-warp instance.  BM64 uses the
-    // same pass on its 64-row tile (acc[4][4] = 64 VGPR, A-LDS 48KB/k-tile).
-    // DG_MEGA_HT_W12P=0 falls back to the 8-warp L1 everywhere (A/B escape).
-    const char* w12p_env = std::getenv("DG_MEGA_HT_W12P");
-    bool use_w12p = (w12p_env != nullptr)
-        ? (std::atoi(w12p_env) != 0)
-        : true;
-    if ((block_m_ht != 128 && block_m_ht != 64) ||
-        block_n_ht != 512 || ht_lb != 768 || is_int8)
-        use_w12p = false;
     // L1-W12: 12 math warps over a 768-wide L1 tile for shapes where 2*ih does
     // not divide by 768 but the trailing block still tiles 8 warps
     // (hy4: 4096 = 5x768 + 256).  The 768-wide tile produces 384 SwiGLU
@@ -1175,24 +1130,22 @@ static void fp8_mega_moe_launch(
     const char* l1w12_env = std::getenv("DG_MEGA_HT_L1W12");
     bool use_l1w12 = (l1w12_env != nullptr)
         ? (std::atoi(l1w12_env) != 0) : false;
-    if (block_m_ht != 128 || ht_lb != 768 || is_int8 ||
+    if (block_m_ht != 128 || is_int8 ||
         (2 * intermediate_hidden) % 768 == 0 ||
         (2 * intermediate_hidden) % 128 != 0 ||
         intermediate_hidden % 128 != 0)
         use_l1w12 = false;
-    // DG_MEGA_HT_L1W12_TAIL12=1 additionally runs the 256-wide tail on all 12
-    // math warps (non-uniform fragment split) instead of 8.  That removes the
-    // tail's 2x A-LDS-per-column and its 2-wave occupancy -- the dominant skew
-    // cost identified in ht_l1_12wave_skew_regression_analysis.md (P2).
     const char* l1w12_tail_env = std::getenv("DG_MEGA_HT_L1W12_TAIL12");
-    const bool use_l1w12_tail12 = use_l1w12 && (l1w12_tail_env != nullptr) &&
-        (std::atoi(l1w12_tail_env) != 0);
+    if (use_l1w12 && l1w12_tail_env && std::atoi(l1w12_tail_env) != 0) {
+        TORCH_WARN_ONCE("DG_MEGA_HT_L1W12_TAIL12 is ignored; the narrow L1 tail "
+                        "uses eight math waves to preserve same-lane gate/up pairs.");
+    }
     // Mixed L1 tiling: 4x768 (12 warp) + 2x512 (8 warp) instead of 5x768 +
     // a 256-wide tail.  Keeps the 6-tile A-reread count but removes the narrow
     // tail that dominates the skew regression (perf_history 2026-11-10 续3).
     // The layout requires 2*ih == 4096; other shapes keep the tail variant.
     const char* l1w12_mix_env = std::getenv("DG_MEGA_HT_L1W12_MIX");
-    const bool use_l1w12_mix = use_l1w12 && !use_l1w12_tail12 &&
+    const bool use_l1w12_mix = use_l1w12 &&
         (2 * intermediate_hidden == 4096) &&
         (l1w12_mix_env != nullptr) && (std::atoi(l1w12_mix_env) != 0);
     // W16: 16 math warps over a 1024-wide L1 tile (4 tiles for 2*ih = 4096).
@@ -1258,31 +1211,6 @@ static void fp8_mega_moe_launch(
                                    : w16l2w16_default_on) &&
         (hidden % 1024 == 0);
 
-    const bool ht_fixed_scale_tile = block_n_ht == 768 ||
-        (block_n_ht == 512 && use_w12p && !use_l1w16 && !use_w16_l2w12 && !use_w16_l2w16);
-
-    // LL and HT BM64 keep dynamic activation scales with the same L1 packing.
-    const bool fixed_scale = fixed_scale_requested && use_ht && block_m_ht == 128;
-    TORCH_CHECK(!fixed_scale ||
-                (ht_scale_layout && ht_fixed_scale_tile &&
-                 (block_n_ht == 512 || ht_wide_return_layout) &&
-                 activation_clamp > 0.0f && std::isfinite(activation_clamp)),
-                "MEGAMOE_W8A8_FIXED_SCALE_ENABLE requires same-lane FP8 HT, "
-                "a supported L2 return layout and a finite positive clamp");
-    const bool packed_return_supported = !is_int8 && !use_decode_phased && adjacent_gate_up &&
-        DG_MEGAMOE_DBUG == 0 && supports_ht_packed_return(hidden, intermediate_hidden);
-    // All ranks choose the packed format from the same option and model
-    // geometry. The L1 scale policy and the local tile do not enter this choice.
-    const HTCombineReturn combine_return = packed_return_supported
-        ? (combine_int8_requested ? HTCombineReturn::Int8 : HTCombineReturn::Fp8)
-        : HTCombineReturn::Bf16;
-
-    const bool full_row_scale = !fixed_scale && use_ht && block_m_ht == 128 &&
-        block_n_ht == 768 && ht_full_row_layout && combine_return != HTCombineReturn::Bf16;
-    const bool fp8_return = combine_return == HTCombineReturn::Fp8;
-    const bool row_int8_opt = full_row_scale && combine_return == HTCombineReturn::Int8;
-    const bool l1_static_fast_math = fast_math && (full_row_scale || fixed_scale);
-
     // SMEM: static smem_silu_result overlays the expert table; dynamic SMEM
     // only when the table outgrows it (BM256's dedicated 2048-entry scratch).
     const size_t ht_static_capacity = (block_m_ht == 256)
@@ -1290,13 +1218,6 @@ static void fp8_mega_moe_launch(
         : static_cast<size_t>(intermediate_hidden) * 4;
     const size_t smem_bytes_ht =
         (expert_count_bytes <= ht_static_capacity ? 0 : expert_count_aligned);
-#else
-    constexpr auto combine_return = HTCombineReturn::Bf16;
-    constexpr bool fixed_scale = false;
-    constexpr bool full_row_scale = false;
-    constexpr bool fp8_return = false;
-    constexpr bool row_int8_opt = false;
-    constexpr bool l1_static_fast_math = false;
 #endif
 
 #if !defined(DG_MEGA_SKIP_LL)
@@ -1369,6 +1290,14 @@ static void fp8_mega_moe_launch(
     }
 #endif
 
+#if !defined(DG_MEGA_SKIP_HT)
+    const bool ht_full_row = use_ht && packed_return_supported &&
+        unified_ht_row_scale_geometry(cfg_bm, 64, hidden, intermediate_hidden,
+                                      768, 12, 12, cfg_bn, cfg_bn == 768 ? 12 : 8)
+        && l1w12_ok && !use_l1w16 && !use_w16_l2w12 && !use_w16_l2w16;
+#else
+    constexpr bool ht_full_row = false;
+#endif
     // Config log: DG_MEGA_CFG_VERBOSE -> stderr; DG_MEGA_CFG_LOG=1 ->
     // per-rank file megamoe_cfg_rank<rank>.log in the current directory
     // (one appended line per launch).
@@ -1404,20 +1333,17 @@ static void fp8_mega_moe_launch(
                 : (use_ht && use_w16_l2w12) ? "w16l2"
                 : (use_ht && use_l1w16) ? "l1w16"
                 : (use_ht && use_l1w12_mix) ? "l1w12mix"
-                : (use_ht && use_l1w12_tail12) ? "l1w12t12"
                 : (use_ht && use_l1w12) ? "l1w12"
                 : (use_ht && cfg_bm == 64 && cfg_bn == 512 &&
-                 !use_w12p) ? "v2"
+                 (!l1w12_ok || is_int8)) ? "v2"
                 : (use_ht && cfg_bn == 768) ? "l2w12"
-                : (use_ht && use_w12p && (2 * intermediate_hidden) % 768 == 0 &&
-                   intermediate_hidden % 384 == 0) ? "w12p"
+                : (use_ht && !is_int8 && l1w12_ok) ? "w12p"
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
-                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), static_cast<int>(fixed_scale),
-                static_cast<int>(full_row_scale), static_cast<int>(fp8_return),
-                static_cast<int>(l1_static_fast_math),
-                static_cast<int>(row_int8_opt),
-                combine_return == HTCombineReturn::Fp8 ? "fp8" :
+                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), 0,
+                static_cast<int>(ht_full_row), 0,
+                static_cast<int>(ht_full_row && fast_math),
+                static_cast<int>(ht_full_row && cfg_bn == 768),
                 combine_return == HTCombineReturn::Int8 ? "int8" : "off");
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
@@ -1477,78 +1403,25 @@ static void fp8_mega_moe_launch(
 
     // ---- Launch macros (both families; only the selected family is taken) -
 #if !defined(DG_MEGA_SKIP_HT)
-    #define LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, STATIC_FAST_MATH) \
+    #define LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, STATIC_FAST_MATH) \
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BM, 64, NUM_SMS, NDISP_SMS, \
             NTW, NMATH, 2, 2, BN, IS_INT8, EPR, NR, DG_MEGA_KRING, L1_BN, L2W, \
-            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, STATIC_FAST_MATH> \
+            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, STATIC_FAST_MATH> \
                 <<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-
-    #define LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN) \
-        LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, FP8_RETURN, false)
-
-    #define LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE) \
-        LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, FIXED_SCALE, FULL_ROW_SCALE, false)
 
     #define LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES) \
         do { \
-            if constexpr (!IS_INT8 && ht_l1_has_gate_up_pairs(2 * (IH), \
-                          (L1_BN) != 0 ? (L1_BN) : (BN), NMATH, TAIL_ALL, WIDE_TILES)) { \
-                if (adjacent_gate_up) { \
-                    if constexpr (DG_MEGAMOE_DBUG == 0 && (BM) == 128 && (NTW) == 12 && \
-                                  (NMATH) == 12 && (L1_BN) == 768 && (GROUP) == 0 && \
-                                  (2 * (IH)) % 768 == 0 && (WIDE_TILES) == 0 && \
-                                  (HIDDEN) % 1024 == 0 && (HIDDEN) <= 8192 && \
-                                  (((BN) == 512 && (L2W) == 8) || \
-                                   ((BN) == 768 && (L2W) == 12 && ((HIDDEN) % 768 == 0 || (HIDDEN) % 768 == 512)))) { \
-                        if (fixed_scale) { \
-                            if (fp8_return) { \
-                                if (l1_static_fast_math) { \
-                                    LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false, true, true); \
-                                } else { \
-                                    LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false, true); \
-                                } \
-                                break; \
-                            } \
-                            if (l1_static_fast_math) { \
-                                LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                    IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false, false, true); \
-                            } else { \
-                                LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                    IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, true, false); \
-                            } \
-                            break; \
-                        } \
-                        if constexpr ((BN) == 768 && (IH) % 256 == 0 && (HIDDEN) >= (IH)) { \
-                            if (full_row_scale) { \
-                                if (fp8_return) { \
-                                    if (l1_static_fast_math) { \
-                                        LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                            IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true, true); \
-                                    } else { \
-                                        LAUNCH_HT_UNIFIED_LAYOUT_RETURN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                            IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, true); \
-                                    } \
-                                } else if (l1_static_fast_math) { \
-                                    LAUNCH_HT_UNIFIED_LAYOUT_MATH(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true, false, true); \
-                                } else { \
-                                    LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, true); \
-                                } \
-                                break; \
-                            } \
-                        } \
-                    } \
+            constexpr bool kSameLane = !IS_INT8 && unified_fp8_l1_uses_same_lane(2 * (IH), HIDDEN); \
+            if constexpr (kSameLane && (WIDE_TILES) == 0 && (GROUP) == 0 && \
+                          unified_ht_row_scale_geometry(BM, 64, HIDDEN, IH, L1_BN, NMATH, NTW, BN, L2W)) { \
+                if (fast_math) { \
                     LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, true, false, false); \
+                        IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, kSameLane, true); \
                     break; \
                 } \
             } \
-            TORCH_CHECK(!adjacent_gate_up, "Selected HT L1 tile splits a same-lane gate/up pair"); \
             LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
-                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, false, false, false); \
+                IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, kSameLane, false); \
         } while (0)
 
     // BM64 V2 (BK=64): runs the BM128-proven GEMM pipeline on a 64-row
@@ -1568,97 +1441,23 @@ static void fp8_mega_moe_launch(
     // cheaper L2 while still giving L1 the 3-waves-per-SIMD shape.
     #define LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
         LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 64, 12, 768, 12, 512, IS_INT8, EPR, NR, 768, 8, 0, false, 0)
-    #define LAUNCH_BN512_BM64_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
-            LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
-            LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
-
-    // BN=512 with selectable launch bounds (DG_MEGA_HT_LB)
-    // 1024 threads = 16 warps (4 waves/SIMD, 192 VGPR/thread, 328B private_seg --may spill)
-    // 768  threads = 12 warps (3 waves/SIMD, 256 VGPR/thread, 36B private_seg --no spill)
-    // 512  threads = 8 warps  (2 waves/SIMD, 256 VGPR/thread, 36B private_seg --no spill)
-    // GEMM always uses 8 math warps (kNFragments=4); extra warps help dispatch/SiLU/combine.
-    // NOTE: NMATH=16 measured @16384 = 57.6ms vs 48.6ms (NMATH=8) -- N-split
-    // doubles A-LDS reads (16 warps x 8KB/ktile), same structural loss as
-    // the BM256 experiment.  Keep 8.
-    #define LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, NMATH, IS_INT8, EPR, NR) \
-        LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 128, NTW, NTH, NMATH, 512, IS_INT8, EPR, NR, 0, 0, 0, false, 0)
-    #define LAUNCH_BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, NMATH, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, NMATH, true, EPR, NR), \
-            LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, NMATH, false, EPR, NR))
-
+    #define LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
+        LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 128, 12, 768, 8, 512, IS_INT8, EPR, NR, 0, 0, 0, false, 0)
     #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        if (ht_lb == 768) { LAUNCH_BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 12, 768, 8, EPR, NR); } \
-        else { TORCH_CHECK(false, "Unsupported (or commented-out) ht_lb: ", ht_lb); }
+        DG_MEGA_IF_INT8_ELSE( \
+            LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+            LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
     // W12-P: L1 tile width 768 / 12 math warps; L2 stays BN512 / 8 math warps
     // (kNumMathWarpsL2Arg = 8, the remaining 4 warps mirror L2's stage bars).
     #define LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
         LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 128, 12, 768, 12, 512, IS_INT8, EPR, NR, 768, 8, 0, false, 0)
-    #define LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
-            LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
-
-    // BM=144/BK=64 (mult-of-16 M tiles >128): BN256, selectable launch bounds.
-    // SMEM: NTW12 = ~57KB, NTW16 = ~62KB (amax scratch overlaid on silu_result).
-    #define LAUNCH_BM144_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 144, 64, NUM_SMS, NDISP_SMS, NTW, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-    #define LAUNCH_BM144_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BM144_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, true, EPR, NR), \
-            LAUNCH_BM144_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, false, EPR, NR))
-
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM144(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        if (ht_lb == 512) { LAUNCH_BM144_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 8, 512, EPR, NR); } \
-        else if (ht_lb == 1024) { LAUNCH_BM144_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 16, 1024, EPR, NR); } \
-        else { LAUNCH_BM144_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 12, 768, EPR, NR); }
-
-    // BM=160/BK=64: SMEM only fits NTW<=12 (a_lds 30KB + silu 15KB + ec 12KB).
-    #define LAUNCH_BM160_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 160, 64, NUM_SMS, NDISP_SMS, NTW, 8, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM160_K2(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BM160_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, true, EPR, NR), \
-            LAUNCH_BM160_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, NTW, NTH, false, EPR, NR))
-
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM160(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        if (ht_lb == 512) { LAUNCH_MEGA_MOE_HT_SPLIT_BM160_K2(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 8, 512, EPR, NR); } \
-        else { LAUNCH_MEGA_MOE_HT_SPLIT_BM160_K2(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 12, 768, EPR, NR); }
-
-    // BM=256/BK=64 dedicated GEMM (gemm_ht_tile_bm256_bk64_* -- NOT a BM128
-    // template widening).  16 math warps, N-split: each warp owns a
-    // distinct 16-col fragment and computes all 256 rows, so acc[16][1]
-    // = 64 VGPRs (the BM128 accumulator profile).  B is fetched once per
-    // column set -- no panel duplication.  NTW=NMATH=16 (1024 threads).
-    #define LAUNCH_BM256_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 256, 64, NUM_SMS, NDISP_SMS, 16, 16, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 1024, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM256(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BM256_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
-            LAUNCH_BM256_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
-
-    // 4-warp variant: BM=128/BK=64 with 4 math warps (kNFragments=4, matching reference)
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, 128, 64, NUM_SMS, NDISP_SMS, 16, 4, 2, 2, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, num_threads, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-    #define LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
-            LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
     // L2-W12X: BN768 / 12 math warps for the L2 groupwise GEMM; the L1 pass
     // keeps its 768-column W12-P tile.  5120 = 6x768 + 512, so each m-block
     // runs six 12-warp tiles plus one 512-wide tile on the proven 8-warp +
     // 4-mirror layout -- exact coverage, nothing computed twice.
-    // Default-on for fitting shapes; DG_MEGA_HT_L2W12=0 reverts to BN512.
     #define LAUNCH_BN768_L2W12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
         LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 128, 12, 768, 12, 768, IS_INT8, EPR, NR, 768, 12, 0, false, 0)
     #define LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
@@ -1688,16 +1487,6 @@ static void fp8_mega_moe_launch(
         DG_MEGA_IF_INT8_ELSE( \
             LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
             LAUNCH_BN512_L1W12_G128_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
-
-    // Same L1-W12 layout with the 256-wide tail also running all 12 math warps
-    // (non-uniform 2/2/2/2 + 8x1 fragment split) instead of 8.  Only the tail
-    // specialization changes; the 768-wide main tile is identical.
-    #define LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, IS_INT8, EPR, NR) \
-        LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, 128, 12, 768, 12, 512, IS_INT8, EPR, NR, 768, 8, 128, true, 0)
-    #define LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
-            LAUNCH_BN512_L1W12_G128_TAIL12_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR))
 
     // Mixed L1 tiling (4 wide 768-column tiles + 2 standard 512-column tiles).
     // kL1WideTilesArg = 4 selects the mixed partition; kL1TailAllWarps stays
@@ -1755,13 +1544,12 @@ static void fp8_mega_moe_launch(
                uses ({2,4,6}); no per-NDISP gate is needed here -- the \
                caller macro is the only source of NDISP values. */ \
             if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
-                if (use_w12p) { LAUNCH_BN512_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+                DG_MEGA_IF_INT8_ELSE( \
+                    LAUNCH_BN512_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+                    LAUNCH_BN512_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR)); } \
             else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
                 if (use_l1w12_mix) { \
                     LAUNCH_BN512_L1W12_MIX_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else if (use_l1w12_tail12) { \
-                    LAUNCH_BN512_L1W12_G128_TAIL12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else if (use_l1w12) { \
                     LAUNCH_BN512_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
@@ -1769,72 +1557,59 @@ static void fp8_mega_moe_launch(
         } while (0)
 
     #define LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR) \
-        if (block_m_ht == 128 && block_n_ht == 768) { \
-            /* L2-W12X: L2 runs 768-wide / 12 warps.  The L1 pass is 768 wide \
-               when 2*ih tiles by it (V4.1), otherwise it stays BN512/8 warps \
-               (hy4: 2*ih = 4096). */ \
-            if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
-                LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-            else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
-                if (use_l1w12) { \
-                    LAUNCH_BN768_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else if constexpr ((2 * (IH)) % 512 == 0 && (IH) % 256 == 0) { \
-                    LAUNCH_BN768_L2W12_L1BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else { TORCH_CHECK(false, "L2W12 BN768 needs 2*ih % 512 == 0 or DG_MEGA_HT_L1W12=1"); } } \
-            else { TORCH_CHECK(false, "L2W12 BN768 requires 2*ih % 768 == 0 (L1 768) or 2*ih % 512 == 0 (L1 512)"); } } \
-        else if (block_m_ht == 128 && block_n_ht == 512) { \
-            /* The W16 family is selected FIRST and its geometry predicate is \
-               orthogonal to the 768 one: step5 (2*ih = 3072 = 4x768 = 3x1024, \
-               ih 1536 = 3x512) satisfies both, and with the old ordering the \
-               W12P predicate won at compile time so the W16 branches were \
-               never even instantiated for it (hy4 only reached them because \
-               4096 % 768 != 0).  W16 geometry: 2*ih % 1024 == 0 and \
-               ih % 512 == 0 (group 512). */ \
-            if constexpr ((2 * (IH)) % 1024 == 0 && (IH) % 512 == 0) { \
-                if (use_w16_l2w16) { \
-                    if constexpr ((HIDDEN) % 1024 == 0) { \
-                        LAUNCH_W16_L2W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+        if (block_m_ht == 128) { \
+            if constexpr (ht_uses_wide_l2(HIDDEN, IH)) { \
+                /* L2-W12X: L2 runs 768-wide / 12 warps.  The L1 pass is 768 wide \
+                   when 2*ih tiles by it (V4.1), otherwise it stays BN512/8 warps \
+                   (hy4: 2*ih = 4096). */ \
+                if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
+                    LAUNCH_BN768_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                else if constexpr ((2 * (IH)) % 128 == 0 && (IH) % 128 == 0) { \
+                    if (use_l1w12) { \
+                        LAUNCH_BN768_L1W12_G128_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                    else if constexpr ((2 * (IH)) % 512 == 0 && (IH) % 256 == 0) { \
+                        LAUNCH_BN768_L2W12_L1BN512_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                    else { TORCH_CHECK(false, "L2W12 BN768 needs 2*ih % 512 == 0 or DG_MEGA_HT_L1W12=1"); } } \
+                else { TORCH_CHECK(false, "L2W12 BN768 requires 2*ih % 768 == 0 (L1 768) or 2*ih % 512 == 0 (L1 512)"); } } \
+            else { \
+                /* The W16 family is selected FIRST and its geometry predicate is \
+                   orthogonal to the 768 one: step5 (2*ih = 3072 = 4x768 = 3x1024, \
+                   ih 1536 = 3x512) satisfies both, and with the old ordering the \
+                   W12P predicate won at compile time so the W16 branches were \
+                   never even instantiated for it (hy4 only reached them because \
+                   4096 % 768 != 0).  W16 geometry: 2*ih % 1024 == 0 and \
+                   ih % 512 == 0 (group 512). */ \
+                if constexpr ((2 * (IH)) % 1024 == 0 && (IH) % 512 == 0) { \
+                    if (use_w16_l2w16) { \
+                        if constexpr ((HIDDEN) % 1024 == 0) { \
+                            LAUNCH_W16_L2W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                        else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+                    else if (use_w16_l2w12) { \
+                        if constexpr ((HIDDEN) % 768 == 0) { \
+                            LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
+                        else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+                    else if (use_l1w16) { \
+                        LAUNCH_BN512_L1W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                     else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-                else if (use_w16_l2w12) { \
-                    if constexpr ((HIDDEN) % 768 == 0) { \
-                        LAUNCH_W16_L2W12_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                    else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-                else if (use_l1w16) { \
-                    LAUNCH_BN512_L1W16_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
                 else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-            else { LAUNCH_HT_BN512_NON_W16(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-        /* env-only variants (DG_MEGA_HT_BM / DG_MEGA_HT_4W / DG_MEGA_HT_BN), */ \
-        /* never auto-selected -- commented out to cut template instantiations: */ \
-        /* else if (block_m_ht == 128 && use_4warp_gemm) { LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
-        /* BN256 variants trimmed: BN512 is the default everywhere: */ \
-        /* else if (block_m_ht == 128) { LAUNCH_MEGA_MOE_HT_SPLIT_BM128(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
-        /* else if (block_m_ht == 144) { LAUNCH_MEGA_MOE_HT_SPLIT_BM144(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
-        /* else if (block_m_ht == 160) { LAUNCH_MEGA_MOE_HT_SPLIT_BM160(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
-        /* else if (block_m_ht == 256) { LAUNCH_MEGA_MOE_HT_SPLIT_BM256(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } */ \
+        } \
         else if (block_m_ht == 64 && block_n_ht == 512) { \
             /* BM64 also gets the 768-column / 12-warp L1 pass where it tiles \
                (default-on for every dispatch count, same as BM128). */ \
             if constexpr ((2 * (IH)) % 768 == 0 && (IH) % 384 == 0) { \
-                if (use_w12p) { LAUNCH_BN512_BM64_W12P_KERN(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } \
-                else { LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
+                DG_MEGA_IF_INT8_ELSE( \
+                    LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, true, EPR, NR), \
+                    LAUNCH_BN512_BM64_W12P_KERN_K(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, false, EPR, NR)); } \
             else { LAUNCH_MEGA_MOE_HT_SPLIT_BM64V2_BN512(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, EPR, NR); } } \
-        else { TORCH_CHECK(false, "HT compiled config is BM128/BN512 or BM64/BN512; got bm=", block_m_ht, " bn=", block_n_ht); }
+        else { TORCH_CHECK(false, "HT compiled configs use BM128/BN768, BM128/BN512 or BM64/BN512; got bm=", block_m_ht, " bn=", block_n_ht); }
 
-    // HT dispatch SM counts kept instantiated: {2, 4, 6, 8}.  The {2,4,6} set
-    // came from the 8/12-wave sweeps in megamoe/perf_history.md (3/5/7 never
-    // beat 4 outside noise and stay pruned).  8 was pruned back then but is
-    // back as a re-sweep value: on the 16-warp W16 path the dispatch phase is
-    // proportionally cheaper, and step5 already flipped 4 -> 6 (perf_history
-    // 2026-11-20).  Every kept value carries BOTH the BN512/8-warp instance and
-    // (where the 768/1024-column pass tiles) the 12/16-wave ones.
-    // Values outside the kept set TORCH_CHECK.
+    // HT dispatch SM counts selected by the runtime heuristics: 2, 4 and 6.
     #define LAUNCH_HT_FOR_SMS(NUM_SMS, TOPK, HIDDEN, IH, EPR, NR) \
         do { \
             if (n_disp_sms == 2) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 2, EPR, NR); } \
             else if (n_disp_sms == 4) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 4, EPR, NR); } \
             else if (n_disp_sms == 6) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 6, EPR, NR); } \
-            else if (n_disp_sms == 8) { LAUNCH_MEGA_MOE_HT(NUM_SMS, TOPK, HIDDEN, IH, 8, EPR, NR); } \
-            else { TORCH_CHECK(false, "HT dispatch SM count not instantiated (kept: 2/4/6/8): ", n_disp_sms); } \
+            else { TORCH_CHECK(false, "HT dispatch SM count not instantiated (kept: 2/4/6): ", n_disp_sms); } \
         } while (0)
 #endif // DG_MEGA_SKIP_HT
 
@@ -1850,32 +1625,16 @@ static void fp8_mega_moe_launch(
         mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 12, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING, 0, 0, 0, false, 0, ADJACENT><<<NUM_SMS, 768, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
     #define LAUNCH_SPLIT_12W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
         do { \
-            if (adjacent_gate_up) { \
-                if constexpr ((2 * (IH)) % 256 == 0) { \
-                    LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, false, EPR, NR, true); \
-                } else { TORCH_CHECK(false, "Same-lane LL requires full 256-column L1 tiles"); } \
-            } else { \
-                DG_MEGA_IF_INT8_ELSE( \
-                    LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, true, EPR, NR, false), \
-                    LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, false, EPR, NR, false)); \
-            } \
+            constexpr bool kSameLane = unified_fp8_l1_uses_same_lane(2 * (IH), HIDDEN); \
+            DG_MEGA_IF_INT8_ELSE( \
+                LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, true, EPR, NR, false), \
+                LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, false, EPR, NR, kSameLane)); \
         } while (0)
 
-    #define LAUNCH_SPLIT_8W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, IS_INT8, EPR, NR) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 8, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING><<<NUM_SMS, 512, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
-    #define LAUNCH_SPLIT_8W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
-        DG_MEGA_IF_INT8_ELSE( \
-            LAUNCH_SPLIT_8W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, true, EPR, NR), \
-            LAUNCH_SPLIT_8W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, false, EPR, NR))
-
-    // Default macro: dispatch based on ll_lb at runtime (compile-time template selection)
-    // Note: NMATH must be <= 12 for 12W variant and <= 8 for 8W variant.
-    // For n_math == 16, use LAUNCH_SPLIT_16W directly (see DISPATCH_SPLIT_INNER).
+    // LL launches 12 waves. Eight compute the LL GEMM and four mirror its barriers.
     #define LAUNCH_MEGA_MOE_SPLIT(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
         do { \
             if (ll_lb == 768) { LAUNCH_SPLIT_12W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR); } \
-            /* 512/1024-thread (8W/16W) instantiations trimmed: 768/12W is */ \
-            /* the only auto-selected LL launch bound. */ \
             else { TORCH_CHECK(false, "Unsupported (or commented-out) LL launch bound: ", ll_lb); } \
         } while (0)
 
@@ -2200,32 +1959,14 @@ static void fp8_mega_moe_launch(
     #undef LAUNCH_HT_FOR_SMS
     #undef LAUNCH_HT_UNIFIED
     #undef LAUNCH_HT_UNIFIED_LAYOUT
-    #undef LAUNCH_HT_UNIFIED_LAYOUT_RETURN
-    #undef LAUNCH_HT_UNIFIED_LAYOUT_MATH
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM144
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM160
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM256
-    #undef LAUNCH_BN512_KERN
     #undef LAUNCH_BN512_KERN_K
-    #undef LAUNCH_BM144_KERN
-    #undef LAUNCH_BM144_KERN_K
-    #undef LAUNCH_BM160_KERN
-    #undef LAUNCH_BM160_KERN_K
-    #undef LAUNCH_BM256_KERN
-    #undef LAUNCH_BM256_KERN_K
     #undef LAUNCH_MEGA_MOE_SPLIT
     #undef LAUNCH_SPLIT_16W
     #undef LAUNCH_SPLIT_16W_K
     #undef LAUNCH_SPLIT_12W
     #undef LAUNCH_SPLIT_12W_K
-    #undef LAUNCH_SPLIT_8W
-    #undef LAUNCH_SPLIT_8W_K
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_K
     #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_BN512_K
-    #undef LAUNCH_MEGA_MOE_HT_SPLIT_BM128_4W_K
     #undef DISPATCH_SPLIT_INNER
     #undef DISPATCH_TOPK_SPLIT
     #undef LAUNCH_MEGA_MOE_DECODE
@@ -2401,17 +2142,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if !defined(DG_MEGA_SKIP_LL) || !defined(DG_MEGA_SKIP_HT)
     m.def("_can_pack_fp8_unified_same_lane", [](int l1_columns, int hidden) {
-        // The pack is reused across batch sizes. Every default L1 tile is
-        // pair-compatible once the shape also covers the LL 256-column tile.
-        if (l1_columns <= 0 || hidden <= 0 || l1_columns % 256 != 0 || hidden % 64 != 0)
-            return false;
-#if !defined(DG_MEGA_SKIP_HT)
-        const char* l1w12 = std::getenv("DG_MEGA_HT_L1W12");
-        const char* tail12 = std::getenv("DG_MEGA_HT_L1W12_TAIL12");
-        if (l1w12 && std::atoi(l1w12) != 0 && tail12 && std::atoi(tail12) != 0)
-            return ht_l1_has_gate_up_pairs(l1_columns, 768, 12, true, 0);
-#endif
-        return true;
+        return l1_columns > 0 && hidden > 0 &&
+            unified_fp8_l1_uses_same_lane(l1_columns, hidden);
     });
     // The launcher chooses LL/HT per call from the shared W6 layout tag.
     m.def("fp8_mega_moe", &fp8_mega_moe_launch,

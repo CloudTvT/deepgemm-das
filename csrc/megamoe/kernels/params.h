@@ -256,7 +256,7 @@ constexpr uint32_t kReturnTileColumns = 768;
 constexpr uint32_t kLLPackedTileColumns = 256;
 // Padding shifts each row's aligned float4 stores to different LDS banks.
 constexpr uint32_t kLLPackedRowStride = kLLPackedTileColumns + 4;
-enum class HTCombineReturn { Bf16, Fp8, Int8 };
+enum class HTCombineReturn { Bf16, Int8 };
 
 __host__ __device__ static inline uint32_t packed_return_payload_padding(uint32_t column) {
     return (column / kReturnTileColumns) * kReturnScaleStride;
