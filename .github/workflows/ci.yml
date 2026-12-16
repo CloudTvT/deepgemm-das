@@ -3,9 +3,6 @@
 name: DeepGEMM CI
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
   pull_request_target:
     branches: [main]
     types: [labeled]
@@ -17,12 +14,11 @@ permissions:
   checks: read
 
 concurrency:
-  # Fork pull_request events and unrelated labels must not cancel an approved run.
+  # Unrelated labels must not cancel an approved run.
   group: deepgemm-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}
   cancel-in-progress: true
 
 env:
-  DTK_VERSION: ${{ vars.DTK_VERSION }}
   PYPI_URL: ${{ vars.PYPI_URL }}
   AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
 
@@ -31,17 +27,14 @@ jobs:
     name: Authorize CI
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.head.repo.full_name != github.repository &&
        github.event.label.name == 'run-hygon-ci')
     runs-on: hygon-cpu
     timeout-minutes: 20
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Check who applied the fork approval label
+      - name: Check who applied the PR approval label
         if: github.event_name == 'pull_request_target'
         shell: bash
         env:
@@ -59,7 +52,7 @@ jobs:
             *) echo "::error::run-hygon-ci must be applied by someone with repository write access."; exit 1 ;;
           esac
 
-      - name: Check out trusted base for fork merge resolution
+      - name: Check out trusted base for PR merge resolution
         if: github.event_name == 'pull_request_target'
         uses: actions/checkout@v4.4.0
         with:
@@ -76,7 +69,7 @@ jobs:
           set -euo pipefail
           sha="${GITHUB_SHA}"
           if [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]; then
-            # Read the merge object without checking out or running fork code.
+            # Read the merge object without checking out or running PR code.
             git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
             sha="$(git rev-parse FETCH_HEAD)"
             head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
@@ -88,19 +81,21 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
   build:
-    name: Build wheel (torch ${{ matrix.torch }})
+    name: Build wheel (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
     needs: authorize
     runs-on: hygon-build
     timeout-minutes: 360
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: --volume /opt/hyhal:/opt/hyhal:ro
     strategy:
       fail-fast: false
       matrix:
-        torch: ["2.11.0", "2.13.0"]
+        version: ${{ fromJSON(vars.DEEPGEMM_PR_MATRIX) }}
     env:
-      TORCH_VERSION: ${{ matrix.torch }}
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4.4.0
@@ -149,7 +144,7 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
-          name: deepgemm-wheel-torch${{ matrix.torch }}
+          name: deepgemm-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
           path: |
             dist/*manylinux*.whl
             dist/ci-merge-sha
@@ -158,12 +153,12 @@ jobs:
           retention-days: 7
 
   test:
-    name: Test (${{ matrix.runner_tag }} / torch ${{ matrix.torch }})
+    name: Test (${{ matrix.runner.tag }} / DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
     needs: [authorize, build]
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ${{ matrix.runner.label }}
     timeout-minutes: 360
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: >-
         --volume /opt/hyhal:/opt/hyhal:ro
         --device /dev/kfd:/dev/kfd
@@ -174,15 +169,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runs_on: hygon-bw1100-4card, runner_tag: bw1100, torch: "2.11.0" }
-          - { runs_on: hygon-bw1100-4card, runner_tag: bw1100, torch: "2.13.0" }
-          - { runs_on: hygon-bw1000-4card, runner_tag: bw1000, torch: "2.11.0" }
-          - { runs_on: hygon-bw1000-4card, runner_tag: bw1000, torch: "2.13.0" }
+        version: ${{ fromJSON(vars.DEEPGEMM_PR_MATRIX) }}
+        runner:
+          - { label: hygon-bw1100-4card, tag: bw1100 }
+          - { label: hygon-bw1000-4card, tag: bw1000 }
     env:
-      TORCH_VERSION: ${{ matrix.torch }}
-      CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner_tag, vars.DTK_VERSION, matrix.torch, vars.PY_VERSION) }}
-      CI_TEST_BRANCH: ci-${{ matrix.runner_tag }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
+      CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner.tag, matrix.version.dtk, matrix.version.torch, matrix.version.python) }}
+      CI_TEST_BRANCH: ci-${{ matrix.runner.tag }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4.4.0
@@ -193,7 +189,7 @@ jobs:
       - name: Download wheel
         uses: actions/download-artifact@v4
         with:
-          name: deepgemm-wheel-torch${{ matrix.torch }}
+          name: deepgemm-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
           path: dist
 
       - name: Verify the wheel matches this tree
@@ -292,7 +288,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: deepgemm-test-${{ matrix.runner_tag }}-torch${{ matrix.torch }}
+          name: deepgemm-test-${{ env.CI_NAME }}
           path: |
             op_test/ci_tests/${{ env.CI_NAME }}_deepgemm_performance_output.xml
             dist/*manylinux*.whl

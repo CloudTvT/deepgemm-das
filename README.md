@@ -88,6 +88,24 @@ DEEPGEMM_PRINT_OP_SIZE=1 DEEPGEMM_PRINT_OP_SIZE_STATS=1 python3 your_script.py
 
 该功能默认关闭。`DEEPGEMM_PRINT_OP_SIZE_STATS=1` 会触发 GPU 同步，性能测试时请关闭。
 
+## 提交代码
+
+所有贡献者都从个人 fork 向本仓库的 `main` 提交 PR。提交后，**Quality Gate 会自动运行**。wheel 编译和 HCU 测试由有仓库写权限的人手动添加 `run-hygon-ci` 标签后启动。
+
+### 内部人员（仓库维护者）
+
+1. 提交 PR 后，在右侧 **Labels** 中手动添加 `run-hygon-ci`，启动 wheel 编译和 HCU 测试。
+2. 如果页面显示 **Update branch**，先更新 PR 分支，再为新提交添加 `run-hygon-ci`。如果旧标签还在，先移除再添加。
+3. 本次PR的提交人员需要负责跟进 本次 CI 的所有流程和评审，及时处理失败或评审意见，直到这笔 PR 合入 `main`。
+
+### 外部贡献者
+
+1. 从个人 fork 提交 PR 后，请在 PR 里留言联系内部人员或仓库维护者，由有写权限的人添加 `run-hygon-ci`，启动 wheel 编译和 HCU 测试。
+2. 如果页面显示 **Update branch**，先更新自己的 PR 分支，再联系维护者为新提交重新添加标签。更新前的 CI 结果对应旧提交。
+3. 在 **Checks** 中跟进结果，并处理评审意见。Quality Gate、wheel 编译和 HCU 测试都通过且评审批准后，由维护者合入 `main`。
+
+详细步骤见 [DeepGEMM 代码提交流程](doc/deepgemm代码提交流程.md)。
+
 ## License
 
 本项目名称：deepgemm-das
