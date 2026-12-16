@@ -148,6 +148,7 @@ static pybind11::dict w4a8_mls_init_local_work(
     hdr.blk_arrived       = reinterpret_cast<uint32_t*>(base + l_off.off_blk_arrived);
     hdr.l1_done           = reinterpret_cast<uint32_t*>(base + l_off.off_l1_done);
     hdr.q_done            = reinterpret_cast<uint32_t*>(base + l_off.off_q_done);
+    hdr.l2_ready_ring     = reinterpret_cast<uint32_t*>(base + l_off.off_l2_ready_ring);
     hdr.l1_meta           = reinterpret_cast<uint32_t*>(base + l_off.off_l1_meta);
     hdr.l1_a_sfrsum       = reinterpret_cast<uint64_t*>(base + l_off.off_l1_a_sfrsum);
     hdr.l1_a_i8           = reinterpret_cast<int8_t*>(base + l_off.off_l1_a_i8);
