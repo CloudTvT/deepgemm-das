@@ -53,7 +53,6 @@ __device__ __forceinline__ void wfp4a8_w8_l2_epilogue(
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 63;
     const int wave = __builtin_amdgcn_readfirstlane(tid / 64);
-    const int row_id = lane & 15;
     const int column = wave * 32 + (lane >> 4) * 8;
 
     float bscale[2][8];
@@ -65,6 +64,9 @@ __device__ __forceinline__ void wfp4a8_w8_l2_epilogue(
     }
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 
+    // Recompute the output row offsets here instead of carrying them through K.
+    int row_id = lane & 15;
+    asm volatile("" : "+v"(row_id) :: "memory");
     #pragma unroll
     for (int mi = 0; mi < M16Tiles; ++mi) {
         const int row = 16 * mi + row_id;
@@ -383,7 +385,6 @@ __device__ __forceinline__ void l1_quantize(
     const int tid = threadIdx.x;
     const int lane = tid & 63;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
-    const int row_id = lane & 15;
     const int column = wave * 32 + (lane >> 4) * 8;
 
     float gate_scale[8], up_scale[8];
@@ -397,10 +398,13 @@ __device__ __forceinline__ void l1_quantize(
     // All waves have finished reading A before the reduction uses its LDS.
     __syncthreads();
     auto* wave_max = reinterpret_cast<float*>(lds);
+    // Keep per-row addresses out of the preceding GEMM's live registers.
+    int activation_row_id = lane & 15;
+    asm volatile("" : "+v"(activation_row_id) :: "memory");
 
     #pragma unroll
     for (int mi = 0; mi < M16Tiles; ++mi) {
-        const int row = 16 * mi + row_id;
+        const int row = 16 * mi + activation_row_id;
         const bool row_ok = row < valid_m;
         const float a_scale = row_ok ? input_scale[row] * kWfp4a8Bf8Restore : 0.f;
         float amax = 0.f;
@@ -427,9 +431,11 @@ __device__ __forceinline__ void l1_quantize(
     }
     __syncthreads();
 
+    int output_row_id = lane & 15;
+    asm volatile("" : "+v"(output_row_id) :: "memory");
     #pragma unroll
     for (int mi = 0; mi < M16Tiles; ++mi) {
-        const int row = 16 * mi + row_id;
+        const int row = 16 * mi + output_row_id;
         if (row >= valid_m)
             continue;
         float amax = 0.f;
