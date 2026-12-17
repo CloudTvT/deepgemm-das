@@ -1386,7 +1386,8 @@ static void fp8_mega_moe_launch(
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
                 "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
-                "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s\n",
+                "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s "
+                "decode_weight_bits=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1410,7 +1411,8 @@ static void fp8_mega_moe_launch(
                 static_cast<int>(ht_full_row), 0,
                 static_cast<int>(ht_full_row && fast_math),
                 static_cast<int>(ht_full_row && cfg_bn == 768),
-                combine_return == HTCombineReturn::Int8 ? "int8" : "off");
+                combine_return == HTCombineReturn::Int8 ? "int8" : "off",
+                use_decode_phased ? (palette_l1 ? 6 : 8) : 0);
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every

@@ -139,6 +139,9 @@ def _require_fabric_support() -> None:
 #                              silently switch backends, because the weights
 #                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
+#   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
+#                              store compact FP8 payloads in shape-preserving
+#                              pair32 tensors for fixed-placement inference.
 # ---------------------------------------------------------------------------
 # Compiled decode shapes: (num_topk, hidden, intermediate_hidden).  Exact
 # (experts_per_rank, num_ranks) topologies use specialized decode kernels;
@@ -155,6 +158,7 @@ _DECODE_MAX_EXPERTS_PER_RANK = 256
 _DECODE_PHASED_DEFAULT_THRESHOLD = 256
 _DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
+_DECODE_COMPACT_CARRIER = os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1"
 # Capacity hint for APIs that run before a SymmBuffer exists (notably the
 # weight packer).  SymmBuffer also refreshes it, so late callers stay in sync.
 _DECODE_PHASED_MAX_TOKENS_HINT: Optional[int] = None
@@ -909,6 +913,13 @@ def transform_weights_for_mega_moe(
     same-lane layout interleaves 16 gate/up channels and carries a trailing
     singleton layout tag. L2 uses ordinary w6.
 
+    Setting ``MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1`` before import lets FP8
+    phased decode store a lossless compact payload inside the original pair32
+    allocation. Tensor shapes and scale tensors stay compatible with loaders
+    that attach a reshape of the packed storage to the model parameters.
+    This mode requires fixed expert placement and parameter aliases used
+    only for bookkeeping. The packed values are consumed by phased decode.
+
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
@@ -1033,6 +1044,11 @@ def transform_weights_for_mega_moe(
         pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
         l1_packed = pack(l1_weights.contiguous().clone())
         l2_packed = pack(l2_weights.contiguous().clone())
+        if _DECODE_COMPACT_CARRIER and not is_int8:
+            compact_l1, compact_l2 = compact_fp8_decode_weights(l1_packed, l2_packed)
+            if compact_l1 is not l1_packed:
+                _store_compact_decode_payload(l1_packed, compact_l1)
+                _store_compact_decode_payload(l2_packed, compact_l2)
         if l1_sf is None and l2_sf is None:
             return l1_packed, l2_packed
         return (l1_packed, l1_sf), (l2_packed, l2_sf)
@@ -1054,6 +1070,34 @@ def transform_weights_for_mega_moe(
     return (l1_w6, l1_sf), (l2_w6, l2_sf)
 
 
+def _store_compact_decode_payload(carrier: torch.Tensor, packed: torch.Tensor) -> None:
+    # Encode into separate buffers before writing either carrier. The forward
+    # path reuses the detached prefix view without allocating or copying.
+    storage = carrier.untyped_storage()
+    payload = carrier.view(-1)[:packed.numel()].view(packed.shape).detach()
+    payload.view(torch.uint8).copy_(packed.view(torch.uint8))
+    storage._deepgemm_decode_payload = (carrier.numel(), tuple(packed.shape))
+    carrier._deepgemm_decode_payload_view = payload
+
+
+def _decode_payload(weight: torch.Tensor) -> torch.Tensor:
+    payload = getattr(weight, "_deepgemm_decode_payload_view", None)
+    if payload is not None:
+        return payload
+    # A reshape or .data alias can lose tensor attributes. The format marker
+    # belongs to the backing storage and still identifies a full-size alias.
+    layout = getattr(weight.untyped_storage(), "_deepgemm_decode_payload", None)
+    if layout is None:
+        return weight
+    original_numel, shape = layout
+    if (weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous()
+            or weight.storage_offset() != 0 or weight.numel() != original_numel):
+        raise ValueError("Compact decode storage requires a full contiguous FP8 weight alias")
+    payload = weight.view(-1)[:original_numel * 3 // 4].view(shape).detach()
+    weight._deepgemm_decode_payload_view = payload
+    return payload
+
+
 def compact_fp8_decode_weights(
     l1: torch.Tensor, l2: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1065,6 +1109,13 @@ def compact_fp8_decode_weights(
     Use this with callers that can store the smaller tensors and keep expert
     placement fixed, since encoding can succeed on only some ranks.
     """
+    if _DECODE_COMPACT_CARRIER:
+        payload_l1, payload_l2 = _decode_payload(l1), _decode_payload(l2)
+        if payload_l1 is not l1 or payload_l2 is not l2:
+            if payload_l1.shape[-1] != 12 or payload_l2.shape[-1] != 12:
+                raise ValueError("Compact decode weights require matching L1 and L2 payloads")
+            return payload_l1, payload_l2
+
     pack = getattr(_C, "_pack_decode_palette", None)
     if pack is None or any(
         weight.dtype != torch.float8_e4m3fn
@@ -1479,6 +1530,9 @@ def fp8_mega_moe(
         l1_weights, l1_weights_sf = l1_weights
     if isinstance(l2_weights, tuple):
         l2_weights, l2_weights_sf = l2_weights
+    if _DECODE_COMPACT_CARRIER:
+        l1_weights = _decode_payload(l1_weights)
+        l2_weights = _decode_payload(l2_weights)
     if num_experts is None:
         num_experts = sym_buffer.num_experts
     if num_topk is None:
