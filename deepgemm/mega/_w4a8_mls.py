@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: MIT
 
-"""Eager 2-slot P2P ring + single-buffered local pool manager for gfx938 W4A8 MLS.
+"""Device-managed 2-slot P2P ring + single-buffered local pool manager for gfx938 W4A8 MLS.
 
 Provides zero-grid-sync hang-safe lifetime management across HIP IPC (single-node)
-and DTK HIP Fabric/RPC (multi-node supernode) while avoiding the dual local-buffer
-memory overhead of legacy W4A8_HANG_FIX=1.
+and DTK HIP Fabric/RPC (multi-node supernode), supporting both Eager and CUDA Graph
+capture/replay for Prefill and Decode with a single unified 5D weight layout.
 """
 
 import os
@@ -78,8 +78,8 @@ class W4A8Mls:
         self.ranks = ranks
         self.peer_memory_mode = peer_memory_mode
         self.epoch = 0
-        self.pending = None
-        self.stream = None
+        self.pending = False
+        self.pending_stream = None
 
         self.uncached_slots = []
         self.combine_slots = []
@@ -138,9 +138,20 @@ class W4A8Mls:
             )
 
             # 4. Allocate single-buffered local work buffer (L2-cached hipMalloc)
+            #    and initialize device-side 2-slot ring table for CUDA Graph safety.
             self.local_buffer, self.local_ptr = native.allocate_hip_local_buffer(local_bytes)
             local_views = native.w4a8_mls_init_local_work(
                 self.local_buffer,
+                int(self.uncached_slots[0]["ptr"]),
+                int(self.uncached_slots[1]["ptr"]),
+                self.uncached_slots[0]["peers_dev"],
+                self.uncached_slots[1]["peers_dev"],
+                self.combine_slots[0]["peers_dev"],
+                self.combine_slots[1]["peers_dev"],
+                int(self.combine_slots[0]["ptr"]),
+                int(self.combine_slots[1]["ptr"]),
+                self.mailbox["peers_dev"],
+                int(self.mailbox["ptr"]),
                 ranks,
                 owner.num_experts,
                 owner.num_max_tokens_per_rank,
@@ -207,30 +218,16 @@ class W4A8Mls:
         topk_weights: torch.Tensor,
         num_tokens: int,
     ) -> None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "W4A8 MLS MegaMoE supports eager execution only; set DG_W4A8_MLS=0 for graph capture"
-            )
-        if self.pending is not None:
+        if self.pending:
             raise RuntimeError("W4A8 MLS requires one fp8_mega_moe launch after each preprocess")
         stream = torch.cuda.current_stream().cuda_stream
-        if self.stream is not None and stream != self.stream:
-            raise RuntimeError("Reuse each W4A8 MLS SymmBuffer on a single CUDA stream")
-        self.stream = stream
-
         owner = self.owner()
-        self.epoch += 1
-        slot = (self.epoch - 1) & 1
-        u_slot = self.uncached_slots[slot]
 
         self.native.w4a8_mls_prepare_and_preprocess(
             x_bf16,
             topk_idx,
             topk_weights,
             self.local_buffer,
-            u_slot["tensor"],
-            self.mailbox["peers_dev"],
-            self.epoch,
             self.ranks,
             owner.num_experts,
             owner.num_max_tokens_per_rank,
@@ -238,8 +235,14 @@ class W4A8Mls:
             owner.num_topk,
             int(num_tokens),
         )
-        owner.x, owner.x_sf, owner.topk_idx, owner.topk_weights = u_slot["slices"]
-        self.pending = slot
+        if not torch.cuda.is_current_stream_capturing():
+            self.epoch += 1
+            slot = (self.epoch - 1) & 1
+            owner.x, owner.x_sf, owner.topk_idx, owner.topk_weights = (
+                self.uncached_slots[slot]["slices"]
+            )
+        self.pending = True
+        self.pending_stream = stream
 
     def launch(
         self,
@@ -255,15 +258,12 @@ class W4A8Mls:
         # fail immediately without requiring a prior preprocess call.
         if not (activation_clamp >= 0.0):
             raise RuntimeError("activation_clamp must be >= 0")
-        if self.pending is None:
+        if not self.pending:
             raise RuntimeError("Call mega_moe_preprocess(mode='w4a8') before fp8_mega_moe(mode='w4a8')")
-        if torch.cuda.current_stream().cuda_stream != self.stream:
+        if torch.cuda.current_stream().cuda_stream != self.pending_stream:
             raise RuntimeError("W4A8 MLS preprocess and launch must use the same CUDA stream")
 
         owner = self.owner()
-        slot = self.pending
-        u_slot = self.uncached_slots[slot]
-        c_slot = self.combine_slots[slot]
         self.native.w4a8_mls_launch(
             y,
             w13_ob,
@@ -271,11 +271,6 @@ class W4A8Mls:
             w13s_tmaj,
             w2s_ob,
             self.local_buffer,
-            u_slot["peers_dev"],
-            c_slot["peers_dev"],
-            int(c_slot["ptr"]),
-            self.mailbox["peers_dev"],
-            self.epoch,
             self.rank,
             self.ranks,
             owner.num_experts,
@@ -284,7 +279,8 @@ class W4A8Mls:
             float(activation_clamp),
             bool(fast_math),
         )
-        self.pending = None
+        self.pending = False
+        self.pending_stream = None
 
     def destroy(self) -> None:
         if self.group is None:

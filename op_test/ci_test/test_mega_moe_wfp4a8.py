@@ -1,29 +1,46 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: MIT
 
-"""End-to-end correctness and performance test for HCU gfx938 MegaMoE WFP4A8.
+"""End-to-end WFP4A8 MegaMoE correctness and performance tests for gfx938.
 
-Verifies the full pipeline (preprocess FP8 -> dispatch -> pull -> L1 FP4xFP8 +
-SwiGLU + groupwise FP8 quant -> L2 FP4xFP8 continuous-K groupwise -> scatter ->
-combine) against a PyTorch reference using signed full-range BF16 inputs and
-all 16 FP4 E2M1 codes (0..15, signed).
+Check FP8 preprocessing, dispatch, both FP4 x FP8 projections, SwiGLU,
+groupwise FP8 quantization and combine against a distributed PyTorch reference.
+The CI modes default to EP8 and all token counts.
 
-Usage:
-  HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_wfp4a8.py 4 512
-  HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 op_test/test_mega_moe_wfp4a8.py 8 512 --ngroup 1
-  HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_wfp4a8.py 4 512 --ngroup 3
-  HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_wfp4a8.py 4 512 --mode w4a8
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py --acc
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py --per
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py --per --num-ranks 4 --tokens 512
+
+Standalone runs default to EP8 and 512 tokens, without writing a CSV.
+
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py 4 512 --ngroup 3
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py 8 512 --bench-only
 """
 
 import argparse
+import csv
+import math
 import os
-import sys
+import warnings
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import deepgemm.mega as megamoe
+
+TOKENS = (1, 8, 16, 32, 64, 96, 128, 256, 512, 1024, 2048, 4096, 8192)
+# Per-device MMAC peak in TFLOP/s (TOP/s for INT8).
+PEAK_PERFORMANCE = {
+    ("gfx938", "FP16", 72): 383.3856,
+    ("gfx938", "FP8", 72): 766.7712,
+    ("gfx938", "FP8", 64): 681.5744,
+    ("gfx938", "INT8", 80): 851.968,
+}
+# Both FP8 x FP8 and FP8 x BF8 use the FP8 peak for this benchmark.
+MMAC_DTYPE = "FP8"
+
 
 E2M1_LUT = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -143,22 +160,33 @@ def bench_gpu(fn, warmup=2, iters=8, barrier_fn=None):
     }, out
 
 
-def worker(rank_idx, args):
+def worker(rank_idx, args, results=None):
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(args.port)
     if args.ngroup > 0:
         os.environ["W4A8_L1_NGROUP"] = str(args.ngroup)
     dist.init_process_group("nccl", rank=rank_idx, world_size=args.num_ranks)
     torch.cuda.set_device(rank_idx)
+    try:
+        # Keep each case's tensors and symmetric buffer local to that case.
+        tokens = [args.tokens] if isinstance(args.tokens, int) else args.tokens
+        timings = [run_case(rank_idx, args, t) for t in tokens]
+        if rank_idx == 0 and results is not None:
+            props = torch.cuda.get_device_properties(rank_idx)
+            results.put((props.gcnArchName.split(":")[0], props.multi_processor_count, timings))
+    finally:
+        dist.destroy_process_group()
+
+
+def run_case(rank_idx, args, t_local):
     group = dist.group.WORLD
     device = torch.cuda.current_device()
 
     num_experts = args.num_ranks * args.local_experts
-    t_local = args.tokens
     hidden = args.hidden
     ih = args.intermediate_hidden
     topk = args.topk
-    mode = args.mode
+    mode = "wfp4a8"
     l1_ngroup = args.ngroup if args.ngroup > 0 else (4 if (2 * ih // 512) % 4 == 0 and t_local >= 2048 else 1)
 
     torch.manual_seed(1000 + rank_idx)
@@ -174,19 +202,18 @@ def worker(rank_idx, args):
     topk_weights = topk_weights.to(torch.float32).contiguous()
     del score
 
-    # All 16 FP4 E2M1 codes (0..15) for wfp4a8, or u4 (0..14) for w4a8
-    hi_code = 16 if mode == "wfp4a8" else 15
+    # All 16 FP4 E2M1 codes (0..15).
     w13_codes = torch.randint(
-        0, hi_code, (args.local_experts, 2 * ih, hidden), device=device, dtype=torch.int8
+        0, 16, (args.local_experts, 2 * ih, hidden), device=device, dtype=torch.int8
     )
     w2_codes = torch.randint(
-        0, hi_code, (args.local_experts, hidden, ih), device=device, dtype=torch.int8
+        0, 16, (args.local_experts, hidden, ih), device=device, dtype=torch.int8
     )
     w13_scale = (torch.rand(args.local_experts, 2 * ih, device=device, dtype=torch.float32) * 0.02 + 0.002)
     w2_scale = (torch.rand(args.local_experts, hidden, device=device, dtype=torch.float32) * 0.02 + 0.002)
 
     y_ref = None
-    if mode == "wfp4a8" and not args.bench_only:
+    if not args.bench_only:
         y_ref = reference_wfp4a8_ep(
             x_local, topk_ids, topk_weights,
             w13_codes, w13_scale, w2_codes, w2_scale,
@@ -241,7 +268,7 @@ def worker(rank_idx, args):
                 f"finite={finite} -> {'PASS' if ok else 'FAIL'}",
                 flush=True,
             )
-        assert ok, f"Rank {rank_idx} accuracy check failed: cos={cos}, rel_l2={rel_l2}, finite={finite}"
+        assert ok, f"Rank {rank_idx} T={t_local} accuracy check failed: cos={cos}, rel_l2={rel_l2}, finite={finite}"
     else:
         if rank_idx == 0:
             print(
@@ -250,17 +277,14 @@ def worker(rank_idx, args):
                 f"finite={finite} y_absmean={out.float().abs().mean().item():.6f}",
                 flush=True,
             )
-        assert finite, f"Rank {rank_idx} produced non-finite output!"
+        assert finite, f"Rank {rank_idx} T={t_local} produced non-finite output!"
 
     sym_buffer.destroy()
     dist.barrier()
-    dist.destroy_process_group()
+    return dict(tokens=t_local, tflops=tflops, **stats)
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("num_ranks", type=int, default=4, nargs="?")
-    p.add_argument("tokens", type=int, default=512, nargs="?")
+def add_case_arguments(p):
     p.add_argument("--local-experts", type=int, default=48)
     p.add_argument("--hidden", type=int, default=5120)
     p.add_argument("--intermediate-hidden", type=int, default=2304)
@@ -269,14 +293,89 @@ def main():
     p.add_argument("--clamp", type=float, default=10.0)
     p.add_argument("--fast-math", action="store_true", default=True)
     p.add_argument("--no-fast-math", dest="fast_math", action="store_false")
-    p.add_argument("--mode", choices=("wfp4a8", "w4a8"), default="wfp4a8")
-    p.add_argument("--bench-only", action="store_true")
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--iters", type=int, default=8)
     p.add_argument("--port", type=int, default=29561)
-    args = p.parse_args()
 
-    mp.spawn(worker, args=(args,), nprocs=args.num_ranks, join=True)
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--acc", action="store_true",
+                      help="check every rank against the distributed PyTorch reference")
+    mode.add_argument("--per", action="store_true",
+                      help="benchmark and write test_mega_moe_wfp4a8.csv in the current directory")
+    mode.add_argument("--bench-only", action="store_true", help="standalone benchmark without CSV output")
+    parser.add_argument("ranks", type=int, nargs="?", help="standalone EP size (default: 8)")
+    parser.add_argument("count", type=int, nargs="?", help="standalone tokens per rank (default: 512)")
+    parser.add_argument("--mode", choices=("wfp4a8",), default="wfp4a8", help=argparse.SUPPRESS)
+    parser.add_argument("--num-ranks", type=int, help="EP size (default: 8)")
+    parser.add_argument("--tokens", type=int, help="run a single token count per rank")
+    parser.add_argument("--peak-tflops", type=float, help="override the single-device FP8 peak")
+    add_case_arguments(parser)
+    args = parser.parse_args()
+    if args.ranks is not None:
+        if args.num_ranks is not None or args.tokens is not None:
+            parser.error("use either positional ranks/count or --num-ranks and --tokens")
+        args.num_ranks, args.tokens = args.ranks, args.count
+    if args.num_ranks is None:
+        args.num_ranks = 8
+    if args.tokens is None:
+        args.tokens = TOKENS if args.acc or args.per else 512
+    args.bench_only = args.per or args.bench_only
+    if not __debug__:
+        parser.error("CI requires assertions. Disable Python optimization (-O or PYTHONOPTIMIZE).")
+    if args.num_ranks <= 0 or (isinstance(args.tokens, int) and args.tokens <= 0):
+        parser.error("--num-ranks and --tokens must be positive")
+    if args.warmup < 0 or args.iters <= 0:
+        parser.error("--warmup must be non-negative and --iters must be positive")
+    if args.peak_tflops is not None and not (math.isfinite(args.peak_tflops) and args.peak_tflops > 0):
+        parser.error("--peak-tflops must be finite and positive")
+    return args
+
+
+def write_performance(args, arch, num_cus, timings):
+    key = (arch, MMAC_DTYPE, num_cus)
+    peak = args.peak_tflops if args.peak_tflops is not None else PEAK_PERFORMANCE.get(key)
+    if peak is None:
+        warnings.warn(f"Unknown MMAC peak for {key}. MFU is N/A. Set --peak-tflops to supply it.")
+
+    # Use rank 0's unrounded event times and per-rank model FLOPs, as in the original test.
+    rows = []
+    for stats in timings:
+        rows.append({
+            "arch": arch,
+            "mmac_dtype": MMAC_DTYPE,
+            "num_cus": num_cus,
+            "peak_tflops": peak if peak is not None else "N/A",
+            "num_ranks": args.num_ranks,
+            "tokens_per_rank": stats["tokens"],
+            "num_experts": args.num_ranks * args.local_experts,
+            "local_experts": args.local_experts,
+            "hidden": args.hidden,
+            "intermediate_hidden": args.intermediate_hidden,
+            "topk": args.topk,
+            "MegaMoE latency(us)": stats["median"] * 1000,
+            "MegaMoE min latency(us)": stats["min"] * 1000,
+            "MegaMoE mean latency(us)": stats["mean"] * 1000,
+            "MegaMoE TFLOPS": stats["tflops"],
+            "MegaMoE MFU(%)": 100 * stats["tflops"] / peak if peak is not None else "N/A",
+        })
+    path = Path.cwd() / "test_mega_moe_wfp4a8.csv"
+    with path.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Saved {len(rows)} performance cases to {path}", flush=True)
+
+
+def main():
+    args = parse_args()
+    results = mp.get_context("spawn").SimpleQueue() if args.per else None
+    mp.spawn(worker, args=(args, results), nprocs=args.num_ranks, join=True)
+    # Only publish results after every rank has passed its checks and exited.
+    if results is not None:
+        write_performance(args, *results.get())
 
 
 if __name__ == "__main__":

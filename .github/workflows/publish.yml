@@ -18,23 +18,21 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish (dtk${{ matrix.dtk }} / py${{ matrix.py }} / torch${{ matrix.torch }})
+    name: Publish (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
     if: github.ref == 'refs/heads/main'
     runs-on: hygon-build
     timeout-minutes: 360
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk }}-rockylinux8.6-py${{ matrix.py }}
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: --volume /opt/hyhal:/opt/hyhal:ro
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { dtk: "26.10", py: "3.12", torch: "2.11.0" }
-          - { dtk: "26.10", py: "3.12", torch: "2.13.0" }
-          - { dtk: "26.04", py: "3.10", torch: "2.11.0" }
+        version: ${{ fromJSON(vars.DEEPGEMM_NIGHTLY_MATRIX) }}
     env:
-      DTK_VERSION: ${{ matrix.dtk }}
-      TORCH_VERSION: ${{ matrix.torch }}
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
       PYPI_URL: ${{ vars.PYPI_URL }}
       AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
     steps:
