@@ -859,19 +859,20 @@ void mega_moe_fp8_kernel_unified(
     constexpr bool kLLPacked = kStagedReturn && kLLGemm && BLOCK_N == kLLPackedTileColumns;
     constexpr bool kHTDirectPacked = kStagedReturn && !kLLGemm && !kUseL2W12X &&
         BLOCK_M != 256 && BLOCK_N == kNumMathWarpsL2 * 64;
-    constexpr bool kL2DirectScatter =
-        !kStagedReturn && !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128) &&
+    constexpr bool kL2DirectScatterTile =
+        !kStagedReturn && !kLLGemm && (DG_MEGAMOE_DBUG == 0) && (BLOCK_M == 128);
+    constexpr bool kL2Bf16DirectScatter = kL2DirectScatterTile &&
         (kALdsBytes >= 16u * (kL2TileNCheck + 8u) * sizeof(hip_bfloat16)) &&
         (((kL2WarpsCheck * 64u) % (kL2TileNCheck / 8u)) == 0) &&
         (!kUseL2W12X || !kL2HasTail ||
          ((8u * 64u) % (kL2TailN / 8u) == 0 &&
           kALdsBytes >= 16u * (kL2TailN + 8u) * sizeof(hip_bfloat16)));
-    constexpr bool kUseInt8Combine =
-        kL2DirectScatter && (kHidden % 1024u == 0) &&
-        (kHidden + (kHidden / 64u) * sizeof(float) <= kHidden * sizeof(hip_bfloat16)) &&
-        ((kL2TileNCheck == 768u && kL2WarpsCheck == 12u) ||
-         (kL2TileNCheck == 512u && kL2WarpsCheck == 8u)) &&
+    using CombineLayout = Int8CombineLayoutHT<kHidden, kL2TileNCheck, kL2WarpsCheck, kALdsBytes>;
+    constexpr bool kUseInt8Combine = kL2DirectScatterTile && CombineLayout::kSupported &&
+        (kHidden + CombineLayout::kNumGroups * sizeof(float) <= kHidden * sizeof(hip_bfloat16)) &&
         (kUseL2W12X ? (!kL2HasTail || kL2TailN == 512u) : (L2_SHAPE_N % BLOCK_N == 0));
+    // A packed INT8 band has its own LDS budget and can fit without a BF16 band.
+    constexpr bool kL2DirectScatter = kL2Bf16DirectScatter || kUseInt8Combine;
 
     // Leave space in the BF16-sized slot for base alignment and one 64 B
     // scale line per tile. Both payload and sideband start on a 64 B boundary.
@@ -2635,8 +2636,10 @@ void mega_moe_fp8_kernel_unified(
                         ? (valid_m <= 32 ? 2 : valid_m <= 64 ? 4 : valid_m <= 96 ? 6 :
                            valid_m <= 112 ? 7 : 8)
                         : ((kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16));
-                    const int l2_epi_bars =
-                        kUseInt8Combine ? ((l2_epi_subtiles + 1) & ~1) : (2 * l2_epi_subtiles);
+                    constexpr int kCombineMSubtiles = CombineLayout::kBandRows / 16;
+                    const int l2_epi_bars = kUseInt8Combine
+                        ? 2 * ((l2_epi_subtiles + kCombineMSubtiles - 1) / kCombineMSubtiles)
+                        : 2 * l2_epi_subtiles;
                     const int l2_gemm_stage_bars = L2_SHAPE_K / BLOCK_K +
                         (kL2DirectScatter ? l2_epi_bars : 0);
                     if (kL2TailProducerEligible && !l2_wide_tile && l2_epi_subtiles >= 4) {
@@ -3157,28 +3160,40 @@ void mega_moe_fp8_kernel_unified(
                     if constexpr (!kSplitPackedCombine) gstore_nt_vec4(out_base + 16ull, out1);
                 };
 
-                ReturnVec buf0[kNumTopk], buf1[kNumTopk];
-                issue_i8_loads(0, buf0);
-
-                uint32_t j = 0;
-                for (; j + 2 < kNumI8Vec4PerLane; j += 2) {
-                    issue_i8_loads(j + 1, buf1);
-                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
-                    accum_and_store_i8(j, buf0);
-
-                    issue_i8_loads(j + 2, buf0);
-                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
-                    accum_and_store_i8(j + 1, buf1);
-                }
-                if (j + 1 < kNumI8Vec4PerLane) {
-                    issue_i8_loads(j + 1, buf1);
-                    asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
-                    accum_and_store_i8(j, buf0);
-                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-                    accum_and_store_i8(j + 1, buf1);
+                if constexpr (kNumTopk >= 8) {
+                    // Retire a complete payload batch before decoding high-TopK INT8.
+                    for (uint32_t j = 0; j < kNumI8Vec4PerLane; ++j) {
+                        ReturnVec buf[kNumTopk];
+                        issue_i8_loads(j, buf);
+                        __builtin_amdgcn_sched_barrier(0);
+                        asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                        accum_and_store_i8(j, buf);
+                    }
                 } else {
-                    asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-                    accum_and_store_i8(j, buf0);
+                    ReturnVec buf0[kNumTopk], buf1[kNumTopk];
+                    issue_i8_loads(0, buf0);
+
+                    uint32_t j = 0;
+                    for (; j + 2 < kNumI8Vec4PerLane; j += 2) {
+                        issue_i8_loads(j + 1, buf1);
+                        asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                        accum_and_store_i8(j, buf0);
+
+                        issue_i8_loads(j + 2, buf0);
+                        asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                        accum_and_store_i8(j + 1, buf1);
+                    }
+                    if (j + 1 < kNumI8Vec4PerLane) {
+                        issue_i8_loads(j + 1, buf1);
+                        asm volatile("s_waitcnt vmcnt(%0)\n\t" :: "n"(kNumTopk) : "memory");
+                        accum_and_store_i8(j, buf0);
+                        asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                        accum_and_store_i8(j + 1, buf1);
+                    } else {
+                        asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+                        accum_and_store_i8(j, buf0);
+                    }
                 }
             } else {
                 auto issue_loads = [&](uint32_t j_idx, vec4i (&buf)[kNumTopk]) __attribute__((always_inline)) {

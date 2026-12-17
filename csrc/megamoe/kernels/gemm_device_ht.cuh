@@ -19,6 +19,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include "params.h"
+#include "int8_combine_layout.h"
 #include "warp_reduce.cuh"       // broadcast_lane0
 #include "activation_device.cuh"  // swiglu_nv
 
@@ -3027,22 +3028,19 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
     }
 #endif
     if constexpr (kDirectScatter && kInt8Combine) {
-        // Group-64 symmetric INT8 direct scatter (2 subtiles = 32 rows per band,
-        // halving P2P byte traffic by 46.9% and epilogue barriers by 2x).
-        static_assert(kNFragments == 4, "INT8 combine requires 64 cols/warp");
-        static_assert((BLOCK_N == 768 && NUM_WARPS == 12) ||
-                          (BLOCK_N == 512 && NUM_WARPS == 8),
-                      "INT8 combine expects BN768/12w or BN512/8w");
-        static_assert(N % 64 == 0, "N must divide evenly by group size 64");
+        // The 16-wave tile scatters one M16 subtile per band to fit LDS.
+        using CombineLayout = Int8CombineLayoutHT<N, BLOCK_N, NUM_WARPS, kALdsCapacityBytes>;
+        static_assert(kNFragments == 4 && CombineLayout::kSupported,
+                      "unsupported group-64 combine layout");
         constexpr bool kFixedUnitReturn = kFixedScale && !kFp8Return;
         constexpr bool kWideBand = kFixedUnitReturn && kPairA128;
         static_assert(!kBand64 || ((kFullRowMode || kFixedScale) && kPairA128 &&
                                   BLOCK_N == 768 && NUM_WARPS == 12));
         constexpr bool kLargeBand = kWideBand || kBand64;
-        constexpr int kBandSubtiles = kLargeBand ? 4 : 2;
+        constexpr int kBandSubtiles = kLargeBand ? 4 : CombineLayout::kBandRows / kMmacRows;
         constexpr int kBandRows = kBandSubtiles * kMmacRows;
         constexpr int kNumBands = (kMSubtiles + kBandSubtiles - 1) / kBandSubtiles;
-        constexpr int kBandStrideI8 = kLargeBand ? BLOCK_N : BLOCK_N + 16;
+        constexpr int kBandStrideI8 = kLargeBand ? BLOCK_N : CombineLayout::kBandStride;
         static_assert(!kLargeBand || BLOCK_N % 128 == 0);
         auto band_offset = [](int row, int column) {
             // Keep each 16-byte vector contiguous. The row selects different
@@ -3050,7 +3048,7 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
             if constexpr (kLargeBand) column ^= (row & 7) * 16;
             return row * kBandStrideI8 + column;
         };
-        constexpr int kScaleStride = 20;             // >= 16 floats, 16B-aligned
+        constexpr int kScaleStride = CombineLayout::kScaleStride;
         static_assert(kALdsCapacityBytes >=
                           kBandRows * kBandStrideI8 +
                               ((kFixedUnitReturn || kBand64) ? 0 : kBandRows * kScaleStride * static_cast<int>(sizeof(float))),
@@ -3070,18 +3068,8 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
         const int s_warp_id = scatter_tid >> 6;
         const int s_lane_id = scatter_tid & 63;
 
-        int r_off0, c_off0;
-        if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
-            r_off0 = (s_warp_id < 8)
-                ? (s_warp_id * 2 + (s_lane_id >> 5))
-                : ((s_warp_id - 8) * 4 + (s_lane_id >> 4));
-            c_off0 = (s_warp_id < 8)
-                ? (s_lane_id & 31)
-                : (32 + (s_lane_id & 15));
-        } else {
-            r_off0 = s_warp_id * 2 + (s_lane_id >> 5);
-            c_off0 = s_lane_id & 31;
-        }
+        const int r_off0 = CombineLayout::scatter_row(s_warp_id, s_lane_id);
+        const int c_off0 = CombineLayout::scatter_chunk(s_warp_id, s_lane_id);
         const int valid_rows = (valid_m_u < M) ? valid_m_u : M;
         constexpr bool kInterleavedReturnScales = kInterleavedReturnTileN > 0;
         static_assert(!kInterleavedReturnScales || kFullRowMode || kFixedScale);
@@ -3462,30 +3450,15 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                                  :: "v"(gaddr), "v"(p[pass]));
                 }
                 if constexpr (!kFixedUnitReturn) {
-                    if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
-                        if (s_warp_id < 2) {
-                            const int s_vec = s_lane_id & 3;
-                            if (s_vec < 3) {
-                                const int s_row = s_warp_id * 16 + (s_lane_id >> 2);
-                                const vec4i sv = *reinterpret_cast<const vec4i*>(
-                                    &scale_lds[s_row * kScaleStride + s_vec * 4]);
-                                uint8_t* sp = smem_dst_row_ptr[band_row_base + s_row];
-                                const uint64_t saddr = reinterpret_cast<uint64_t>(sp) + scale_store_offset(s_vec);
-                                asm volatile("global_store_dwordx4 %0, %1, off\n\t"
-                                             :: "v"(saddr), "v"(sv));
-                            }
-                        }
-                    } else {
-                        if (s_warp_id == 0) {
-                            const int s_row = s_lane_id >> 1;
-                            const int s_vec = s_lane_id & 1;
-                            const vec4i sv = *reinterpret_cast<const vec4i*>(
-                                &scale_lds[s_row * kScaleStride + s_vec * 4]);
-                            uint8_t* sp = smem_dst_row_ptr[band_row_base + s_row];
-                            const uint64_t saddr = reinterpret_cast<uint64_t>(sp) + scale_store_offset(s_vec);
-                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
-                                         :: "v"(saddr), "v"(sv));
-                        }
+                    if (CombineLayout::writes_scale(s_warp_id, s_lane_id)) {
+                        const int s_row = CombineLayout::scale_row(s_warp_id, s_lane_id);
+                        const int s_vec = CombineLayout::scale_vec(s_lane_id);
+                        const vec4i sv = *reinterpret_cast<const vec4i*>(
+                            &scale_lds[s_row * kScaleStride + s_vec * 4]);
+                        uint8_t* sp = smem_dst_row_ptr[band_row_base + s_row];
+                        const uint64_t saddr = reinterpret_cast<uint64_t>(sp) + scale_store_offset(s_vec);
+                        asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                     :: "v"(saddr), "v"(sv));
                     }
                 }
             } else if (band_row_base < valid_rows) {
@@ -3504,33 +3477,17 @@ __device__ void gemm_ht_tile_bm128_bk64_groupwise(
                     }
                 }
                 if constexpr (!kFixedUnitReturn) {
-                    if constexpr (BLOCK_N == 768 && NUM_WARPS == 12) {
-                        if (s_warp_id < 2) {
-                            const int s_vec = s_lane_id & 3;
-                            const int s_row = s_warp_id * 16 + (s_lane_id >> 2);
-                            const int r_global = band_row_base + s_row;
-                            if (s_vec < 3 && r_global < valid_rows) {
-                                const vec4i sv = *reinterpret_cast<const vec4i*>(
-                                    &scale_lds[s_row * kScaleStride + s_vec * 4]);
-                                uint8_t* sp = smem_dst_row_ptr[r_global];
-                                const uint64_t saddr = reinterpret_cast<uint64_t>(sp) + scale_store_offset(s_vec);
-                                asm volatile("global_store_dwordx4 %0, %1, off\n\t"
-                                             :: "v"(saddr), "v"(sv));
-                            }
-                        }
-                    } else {
-                        if (s_warp_id == 0) {
-                            const int s_row = s_lane_id >> 1;
-                            const int s_vec = s_lane_id & 1;
-                            const int r_global = band_row_base + s_row;
-                            if (r_global < valid_rows) {
-                                const vec4i sv = *reinterpret_cast<const vec4i*>(
-                                    &scale_lds[s_row * kScaleStride + s_vec * 4]);
-                                uint8_t* sp = smem_dst_row_ptr[r_global];
-                                const uint64_t saddr = reinterpret_cast<uint64_t>(sp) + scale_store_offset(s_vec);
-                                asm volatile("global_store_dwordx4 %0, %1, off\n\t"
-                                             :: "v"(saddr), "v"(sv));
-                            }
+                    if (CombineLayout::writes_scale(s_warp_id, s_lane_id)) {
+                        const int s_row = CombineLayout::scale_row(s_warp_id, s_lane_id);
+                        const int s_vec = CombineLayout::scale_vec(s_lane_id);
+                        const int r_global = band_row_base + s_row;
+                        if (r_global < valid_rows) {
+                            const vec4i sv = *reinterpret_cast<const vec4i*>(
+                                &scale_lds[s_row * kScaleStride + s_vec * 4]);
+                            uint8_t* sp = smem_dst_row_ptr[r_global];
+                            const uint64_t saddr = reinterpret_cast<uint64_t>(sp) + scale_store_offset(s_vec);
+                            asm volatile("global_store_dwordx4 %0, %1, off\n\t"
+                                         :: "v"(saddr), "v"(sv));
                         }
                     }
                 }
