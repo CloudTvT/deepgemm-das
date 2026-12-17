@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <hip/hip_runtime.h>
 #include "params.h"
+#include "decode_phased/decode_quant.cuh"
 
 namespace deep_gemm::mega::hcu {
 
@@ -287,6 +288,30 @@ void mega_moe_preprocess_kernel(
 }
 
 // ============================================================================
+// Four independent waves process four complete rows. Avoid CTA reductions and
+// preserve the input quantizer's distinct 1e-4 amax floor.
+template <bool TopkIdxI64, bool TopkWeightsBf16>
+__global__ __launch_bounds__(256)
+void mega_moe_preprocess_fp8_5120(
+    const uint16_t* __restrict__ x, const void* __restrict__ indices,
+    const void* __restrict__ weights, uint8_t* __restrict__ out,
+    float* __restrict__ scales, int64_t* __restrict__ out_indices,
+    float* __restrict__ out_weights, int rows) {
+#if defined(__gfx938__)
+    const int first = blockIdx.x * 4;
+    const int row = first + threadIdx.x / 64;
+    const int lane = threadIdx.x % 64;
+    if (row >= rows) return;
+    if (lane < 6)
+        stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
+            indices, weights, out_indices, out_weights, static_cast<int64_t>(row) * 6 + lane);
+    const int64_t offset = static_cast<int64_t>(first) * 5120;
+    decode_pair32::quantize_l1_rows_fast_fp8<5120, 4, 1, 64, false, true>(
+        x + offset, out + offset, scales + first, min(rows - first, 4));
+#endif
+}
+
+// ============================================================================
 // Host launcher
 // ============================================================================
 
@@ -327,7 +352,13 @@ static inline void launch_mega_moe_preprocess(
 
 #define LAUNCH_PREPROCESS_TOPK(TOPK_I64, TOPK_W_BF16) \
     do { \
-        if (is_int8) { \
+        if (!is_int8 && hidden == 5120 && topk == 6 && rows >= 1024) { \
+            hipLaunchKernelGGL( \
+                (mega_moe_preprocess_fp8_5120<TOPK_I64, TOPK_W_BF16>), \
+                dim3((rows + 3) / 4), block, 0, stream, \
+                static_cast<const uint16_t*>(x_bf16), topk_idx, topk_weights, \
+                static_cast<uint8_t*>(out_fp8), out_scale, out_topk_idx, out_topk_weights, rows); \
+        } else if (is_int8) { \
             LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, true); \
         } else { \
             LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, false); \
