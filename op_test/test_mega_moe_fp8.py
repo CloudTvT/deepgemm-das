@@ -17,6 +17,9 @@ Test structure is fully aligned with mega-moe/V2/tests/test_mega_moe12.py:
     DG_INIT_MODE selects the data distribution: "randn" (default, scaled
     randn*0.05 + softmax topk; atol=0.00355 + 0.03*amax + 0.02*|ref|) or "nv"
     (NV-style unit-variance randn + raw topk scores; 0.02*amax + 0.02*|ref|).
+    DG_DECODE_PALETTE_FIXTURE=1 constrains synthetic FP8 weights to values
+    the phased decode palette can encode losslessly. Set
+    MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1 to exercise the 6-bit launch.
 """
 
 import torch
@@ -845,6 +848,20 @@ def dump_mega_prof(prof: torch.Tensor, rank_idx: int, kernel_ms: float,
           ms_ts(15, np.ones(nb, bool)), flush=True)
 
 
+def _make_decode_palette_weights(weights):
+    """Map synthetic weights to the nearest magnitude supported by the codec."""
+    codes = torch.arange(128, dtype=torch.uint8)
+    bases = codes & 0x47
+    palette = codes[(bases == 0x00) | (bases == 0x41) | (bases == 0x42) | (bases == 0x46)]
+    magnitudes = codes.view(torch.float8_e4m3fn).float().nan_to_num_(nan=0.0)
+    nearest = (magnitudes[:, None] - magnitudes[palette.long()]).abs().argmin(dim=1)
+    positive = palette[nearest]
+    lookup = torch.cat((positive, positive | 0x80)).to(weights.device)
+    # Limit the index tensor to one expert at a time.
+    for expert in weights.view(torch.uint8):
+        expert.copy_(lookup[expert.long()])
+
+
 #   1. Golden reference run (framework ref --combine_ref)
 #   2. Fused kernel run (run_fused --y) --replaced
 #   3. Compare combine_ref vs y
@@ -929,12 +946,15 @@ def test(
         _init_mode = "randn" if os.environ.get("DG_RANDN_INIT", "1") == "1" else "nv"
     NV_INIT = _init_mode == "nv"
     RANDN_INIT = not NV_INIT
+    use_palette_fixture = os.environ.get("DG_DECODE_PALETTE_FIXTURE") == "1"
     _seed = int(os.environ.get("DG_SEED", "1234")) + rank_idx
     torch.manual_seed(_seed)
     torch.cuda.manual_seed_all(_seed)
     _input_scale = float(os.environ.get("DG_INPUT_SCALE", "0.05"))
     _weight_scale = float(os.environ.get("DG_WEIGHT_SCALE", "0.05"))
     print(f"[rank {rank_idx}] seed={_seed} init_mode={_init_mode}", flush=True)
+    if use_palette_fixture:
+        print(f"[rank {rank_idx}] using compressible FP8 decode palette weights", flush=True)
 
     # Generate input
     x_sf_local = None
@@ -1030,6 +1050,8 @@ def test(
                 device=torch.cuda.current_device(),
                 dtype=torch.float32,
             ).to(torch.float8_e4m3fn)
+    if use_palette_fixture:
+        _make_decode_palette_weights(l1_weights)
     torch.cuda.empty_cache()
     print(f"[rank {rank_idx}] <<< l1_weights_fp8 ready, shape={l1_weights.shape}", flush=True)
 
@@ -1102,6 +1124,8 @@ def test(
                 device=torch.cuda.current_device(),
                 dtype=torch.float32,
             ).to(torch.float8_e4m3fn)
+    if use_palette_fixture:
+        _make_decode_palette_weights(l2_weights)
     torch.cuda.empty_cache()
     print(f"[rank {rank_idx}] <<< l2_weights_fp8 ready, shape={l2_weights.shape}", flush=True)
 
