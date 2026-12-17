@@ -1054,6 +1054,38 @@ def transform_weights_for_mega_moe(
     return (l1_w6, l1_sf), (l2_w6, l2_sf)
 
 
+def compact_fp8_decode_weights(
+    l1: torch.Tensor, l2: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Losslessly shrink a pair of FP8 phased-decode weights at model load.
+
+    Pass the packed weight tensors from `transform_weights_for_mega_moe`.
+    The scales are unchanged. When both tensors can be encoded, their last
+    pair32 dimension shrinks from 16 to 12. Otherwise return both inputs as-is.
+    Use this with callers that can store the smaller tensors and keep expert
+    placement fixed, since encoding can succeed on only some ranks.
+    """
+    pack = getattr(_C, "_pack_decode_palette", None)
+    if pack is None or any(
+        weight.dtype != torch.float8_e4m3fn
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or weight.dim() != 7
+        or weight.shape[-4:] != (2, 4, 16, 16)
+        or weight.numel() == 0
+        for weight in (l1, l2)
+    ):
+        return l1, l2
+
+    compact_l1 = pack(l1)
+    if compact_l1.size(-1) == 16:
+        return l1, l2
+    compact_l2 = pack(l2)
+    if compact_l2.size(-1) == 16:
+        return l1, l2
+    return compact_l1, compact_l2
+
+
 # DG_MEGA_TOPK_STATS=<dir>: per-call topk send histogram capture.
 # Each fp8_mega_moe call appends (num_tokens, num_experts, bincount) rows;
 # flushed every 512 calls to <dir>/topk_rank<r>_<seq>.pt. Summing the same

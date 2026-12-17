@@ -22,6 +22,7 @@
 #include <vector>
 #include <torch/python.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_runtime.h>
 
 // Supernode (cross-node) peer memory: DTK HIP fabric shareable handles.
@@ -58,6 +59,64 @@
 #include "kernels/mega_moe_preprocess.cuh"
 
 namespace deep_gemm::mega::hcu {
+
+#if !defined(DG_MEGA_SKIP_DECODE)
+using PaletteFP8Vector = uint32_t __attribute__((ext_vector_type(4)));
+
+__global__ void try_encode_decode_palette(const PaletteFP8Vector* input, uint32_t* output,
+                                          int64_t packets, int* unsupported) {
+    bool invalid = false;
+    for (int64_t index = blockIdx.x * blockDim.x + threadIdx.x; index < packets;
+         index += blockDim.x * gridDim.x) {
+        const PaletteFP8Vector raw = input[index];
+        uint32_t codes01 = 0, codes23 = 0, extra = 0;
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            #pragma unroll
+            for (int byte = 0; byte < 4; ++byte) {
+                const int shift = byte * 8;
+                const uint32_t value = (raw[word] >> shift) & 255u;
+                const uint32_t base = value & 0x47u;
+                invalid |= base != 0 && base != 65 && base != 66 && base != 70;
+                const uint32_t selector = (base == 65 ? 1u : base == 66 ? 2u : base == 70 ? 3u : 0u);
+                const uint32_t nibble = selector | ((value >> 5) & 4u) | (value & 8u);
+                if (word < 2)
+                    codes01 |= nibble << (shift + (word % 2) * 4);
+                else
+                    codes23 |= nibble << (shift + (word % 2) * 4);
+                extra |= ((value >> 4) & 3u) << (shift + word * 2);
+            }
+        }
+        output[index * 3] = codes01;
+        output[index * 3 + 1] = codes23;
+        output[index * 3 + 2] = extra;
+    }
+    if (__syncthreads_or(invalid) && threadIdx.x == 0) atomicExch(unsupported, 1);
+}
+
+// Build a second representation at model initialization. Unknown FP8 codes
+// stay in the ordinary pair32 representation, with no rounding.
+static torch::Tensor pack_decode_palette(const torch::Tensor& weight) {
+    TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == torch::kFloat8_e4m3fn &&
+                weight.is_contiguous() && weight.dim() == 7 && weight.size(3) == 2 &&
+                weight.size(4) == 4 && weight.size(5) == 16 && weight.size(6) == 16 &&
+                weight.numel() != 0 && reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+                "FP8 palette packing requires contiguous pair32 weights");
+    const c10::cuda::CUDAGuard guard(weight.device());
+    auto sizes = weight.sizes().vec();
+    sizes[6] = 12;
+    auto packed = torch::empty(sizes, weight.options());
+    auto invalid = torch::zeros({1}, weight.options().dtype(torch::kInt));
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const auto packets = weight.numel() / 16;
+    hipLaunchKernelGGL(try_encode_decode_palette, dim3(512), dim3(256), 0, stream,
+                       reinterpret_cast<const PaletteFP8Vector*>(weight.data_ptr()),
+                       reinterpret_cast<uint32_t*>(packed.data_ptr()), packets, invalid.data_ptr<int>());
+    const auto status = hipGetLastError();
+    TORCH_CHECK(status == hipSuccess, "palette packing failed: ", hipGetErrorString(status));
+    return invalid.item<int>() == 0 ? packed : weight;
+}
+#endif
 
 // ============================================================================
 // Runtime debug level --set from DG_DBUG_LEVEL env var
@@ -565,6 +624,10 @@ static void fp8_mega_moe_launch(
     // the L1 w6 weight with a trailing singleton dimension.
     const bool adjacent_gate_up = l1_dim == 7 && l1_sizes[6] == 1;
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
+    const bool palette_l1 = pair32_weights && l1_sizes[6] == 12;
+    const bool palette_l2 = l2_dim == 7 && l2_sizes[6] == 12;
+    TORCH_CHECK(palette_l1 == palette_l2 && (!palette_l1 || !is_int8),
+                "Compact pair32 requires matching FP8 decode weights");
     TORCH_CHECK(pair32_weights == (l2_dim == 7),
                 "MegaMoE L1 and L2 must both use pair32 for phased decode");
     TORCH_CHECK(!adjacent_gate_up || (!is_int8 && l2_dim == 6),
@@ -573,7 +636,7 @@ static void fp8_mega_moe_launch(
         ep_r1 = l1_sizes[0]; ih2 = l1_sizes[1]; hid1 = l1_sizes[2];
     } else if (l1_dim == 6 || l1_dim == 7) {
         ep_r1 = l1_sizes[0];
-        ih2 = l1_weights.numel() / ep_r1 / hidden;
+        ih2 = palette_l1 ? l1_sizes[2] * 32 : l1_weights.numel() / ep_r1 / hidden;
         hid1 = hidden;
     } else {
         TORCH_CHECK(false, "l1_weights must be 3D, 6D (w6) or 7D (pair32), got ", l1_dim, "D");
@@ -582,7 +645,7 @@ static void fp8_mega_moe_launch(
         ep_r2 = l2_sizes[0]; hid2 = l2_sizes[1]; ih = l2_sizes[2];
     } else if (l2_dim == 6 || l2_dim == 7) {
         ep_r2 = l2_sizes[0];
-        ih = l2_weights.numel() / ep_r2 / hidden;
+        ih = palette_l2 ? l2_sizes[1] * 64 : l2_weights.numel() / ep_r2 / hidden;
         hid2 = hidden;
     } else {
         TORCH_CHECK(false, "l2_weights must be 3D, 6D (w6) or 7D (pair32), got ", l2_dim, "D");
@@ -635,14 +698,16 @@ static void fp8_mega_moe_launch(
     // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
     // validated here; a wrong layout would silently produce garbage otherwise.
     if (pair32_weights) {
-        auto check_pair32 = [](const torch::Tensor& w, const char* tag,
+        auto check_pair32 = [palette_l1](const torch::Tensor& w, const char* tag,
                                int64_t experts, int64_t n, int64_t k) {
             const auto s = w.sizes();
+            const int64_t bytes_per_packet = palette_l1 ? 12 : 16;
             TORCH_CHECK(s[0] == experts && s[1] == k / 64 && s[2] == n / 32 &&
-                        s[3] == 2 && s[4] == 4 && s[5] == 16 && s[6] == 16,
+                        s[3] == 2 && s[4] == 4 && s[5] == 16 && s[6] == bytes_per_packet
+                        && (!palette_l1 || w.is_contiguous()),
                         tag, " weights must use the pair32 layout "
-                        "[E, K/64, N/32, 2, 4, 16, 16] = [",
-                        experts, ",", k / 64, ",", n / 32, ",2,4,16,16], got [",
+                        "[E, K/64, N/32, 2, 4, 16, bytes_per_packet] = [",
+                        experts, ",", k / 64, ",", n / 32, ",2,4,16,", bytes_per_packet, "], got [",
                         s[0], ",", s[1], ",", s[2], ",", s[3], ",", s[4], ",",
                         s[5], ",", s[6], "]");
         };
@@ -951,6 +1016,7 @@ static void fp8_mega_moe_launch(
     }
     // A pair32 weight tensor cannot feed the unified kernels (different byte
     // layout, same shape), so refuse instead of producing silent garbage.
+    TORCH_CHECK(!palette_l1 || use_decode_phased, "Compact pair32 requires phased decode");
     if (pair32_weights && !use_decode_phased) {
         TORCH_CHECK(false,
             "pair32 (7D) MegaMoE weights require the decode phased kernel, which "
@@ -1724,6 +1790,23 @@ static void fp8_mega_moe_launch(
                 static_cast<size_t>(BM_) * 256 * sizeof(hip_bfloat16); \
             auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
                 TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>; \
+            const bool palette_tail = palette_l1 && ((BM_) == 16) && num_tokens <= 32; \
+            if constexpr (!(INT8_)) { \
+                if (palette_l1 && !palette_tail) { \
+                    decode_kernel = mega_moe_fp8_kernel_decode_phased< \
+                        TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_, true>; \
+                } \
+            } \
+            if constexpr ((BM_) == 16 && !(INT8_)) { \
+                if (num_tokens <= 32) { \
+                    decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
+                        TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>; \
+                    if (palette_l1) { \
+                        decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
+                            TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_, true>; \
+                    } \
+                } \
+            } \
             int decode_resident = 0; \
             TORCH_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor( \
                             &decode_resident, decode_kernel, decode_threads, decode_smem) == hipSuccess \
@@ -2162,6 +2245,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::call_guard<pybind11::gil_scoped_release>());
 #endif
 
+#if !defined(DG_MEGA_SKIP_DECODE)
+    m.def("_pack_decode_palette", &pack_decode_palette);
+#endif
     m.def("mega_moe_prof_fetch", &mega_moe_prof_fetch,
           "Fetch the DG_MEGA_PROF per-block phase buffer (int64[num_sms*16])");
     m.def("get_hang_record_ptr", &get_hang_record_ptr,

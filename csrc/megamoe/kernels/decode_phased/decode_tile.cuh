@@ -52,6 +52,33 @@ struct WeightPacket {
     Fragment fragments[4];
 };
 
+using CompactFragment = uint32_t __attribute__((ext_vector_type(3)));
+struct CompactWeightPacket {
+    CompactFragment fragments[4];
+};
+
+__device__ __forceinline__ uint32_t expand_weight_word(uint32_t codes, uint32_t extra) {
+    // The byte selector includes the sign. Bits 3, 4 and 5 travel verbatim.
+    const uint32_t base = __builtin_amdgcn_perm(
+        0xc6c2c180u, 0x46424100u, codes & 0x07070707u);
+    uint32_t with_bit3, result;
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(with_bit3) : "s"(0x08080808u), "v"(codes), "v"(base));
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(result) : "s"(0x30303030u), "v"(extra), "v"(with_bit3));
+    return result;
+}
+
+__device__ __forceinline__ Fragment expand_weight(CompactFragment packed) {
+    Fragment result;
+    result.words = I32x4{
+        static_cast<int32_t>(expand_weight_word(packed[0], packed[2] << 4)),
+        static_cast<int32_t>(expand_weight_word(packed[0] >> 4, packed[2] << 2)),
+        static_cast<int32_t>(expand_weight_word(packed[1], packed[2])),
+        static_cast<int32_t>(expand_weight_word(packed[1] >> 4, packed[2] >> 2))};
+    return result;
+}
+
 __device__ __forceinline__ void wait_global() {
     __builtin_amdgcn_sched_barrier(0);
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -107,6 +134,25 @@ __device__ __forceinline__ void load_weights(
     }
 }
 
+template <int N>
+__device__ __forceinline__ void load_weights(
+    CompactWeightPacket& packet, const U32x4& weights, int stage, int n32, int lane) {
+    constexpr int stripe_bytes = 2 * kWarpSize * 12;
+    const int first = __builtin_amdgcn_readfirstlane(
+        (stage * 2 * (N / 32) + n32) * stripe_bytes);
+    const int lane_offset = lane * 12;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int stripe = first + half * (N / 32) * stripe_bytes;
+        asm volatile("buffer_load_dwordx3 %0, %1, %2, %3 offen offset:0"
+                     : "=v"(packet.fragments[half * 2])
+                     : "v"(lane_offset), "s"(weights), "s"(stripe) : "memory");
+        asm volatile("buffer_load_dwordx3 %0, %1, %2, %3 offen offset:768"
+                     : "=v"(packet.fragments[half * 2 + 1])
+                     : "v"(lane_offset), "s"(weights), "s"(stripe) : "memory");
+    }
+}
+
 template <int Offset>
 __device__ __forceinline__ void read_activations(
     uint32_t first_address, uint32_t second_address, Fragment& first, Fragment& second) {
@@ -126,6 +172,36 @@ __device__ __forceinline__ void accumulate(
             a.halves[0], weight.halves[0], acc[pair], 0, 0);
         acc[pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
             a.halves[1], weight.halves[1], acc[pair], 0, 0);
+    }
+}
+
+__device__ __forceinline__ void accumulate(
+    F32x4 (&acc)[2], const Fragment& a, const CompactWeightPacket& b, int half) {
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const auto weight = expand_weight(b.fragments[half * 2 + pair]);
+        acc[pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+            a.halves[0], weight.halves[0], acc[pair], 0, 0);
+        acc[pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+            a.halves[1], weight.halves[1], acc[pair], 0, 0);
+    }
+}
+
+template <int RowHalves>
+__device__ __forceinline__ void accumulate_compact_rows(
+    F32x4 (&acc)[RowHalves][2], const Fragment (&a)[RowHalves],
+    const CompactWeightPacket& b, int half) {
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        const auto weight = expand_weight(b.fragments[half * 2 + pair]);
+        #pragma unroll
+        for (int row = 0; row < RowHalves; ++row)
+            acc[row][pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+                a[row].halves[0], weight.halves[0], acc[row][pair], 0, 0);
+        #pragma unroll
+        for (int row = 0; row < RowHalves; ++row)
+            acc[row][pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+                a[row].halves[1], weight.halves[1], acc[row][pair], 0, 0);
     }
 }
 
@@ -192,7 +268,7 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 //   ScaleStride   : stride (in floats) between consecutive rows of a_scale
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
-          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false>
+          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
@@ -230,7 +306,7 @@ __device__ __forceinline__ void tile(
 
     auto* shared = reinterpret_cast<int8_t*>(scratch) + partition * 2 * activation_bytes;
     const auto lhs = resource(matrix_a, valid_rows * K);
-    const auto rhs = resource(matrix_b, N * K);
+    const auto rhs = resource(matrix_b, N * K / 4 * (Compact ? 3 : 4));
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
     const uint32_t a_first = lds + row * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second = lds + row * kStepK + ((panel + 4) ^ (row & 7)) * 16;
@@ -240,7 +316,7 @@ __device__ __forceinline__ void tile(
     const uint32_t a_second_third = lds + (row + 32) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
     using Accumulator = std::conditional_t<IsInt8, I32x4, F32x4>;
     Accumulator acc[bands][row_halves][2]{};
-    WeightPacket weights[2][bands];
+    std::conditional_t<Compact, CompactWeightPacket, WeightPacket> weights[2][bands];
     if constexpr (WaveLocalA) {
         if (math_wave) {
             Fragment a[2][2];
@@ -301,14 +377,22 @@ __device__ __forceinline__ void tile(
                     read_activations<slot * activation_bytes>(a_first_hi, a_second_hi, first[1], second[1]);
                 if constexpr (row_halves == 3)
                     read_activations<slot * activation_bytes>(a_first_third, a_second_third, first[2], second[2]);
-                #pragma unroll
-                for (int rh = 0; rh < row_halves; ++rh) {
+                if constexpr (Compact && row_halves > 1) {
                     #pragma unroll
-                    for (int band = 0; band < bands; ++band)
-                        accumulate(acc[band][rh], first[rh], weights[slot][band], 0);
+                    for (int band = 0; band < bands; ++band) {
+                        accumulate_compact_rows(acc[band], first, weights[slot][band], 0);
+                        accumulate_compact_rows(acc[band], second, weights[slot][band], 1);
+                    }
+                } else {
                     #pragma unroll
-                    for (int band = 0; band < bands; ++band)
-                        accumulate(acc[band][rh], second[rh], weights[slot][band], 1);
+                    for (int rh = 0; rh < row_halves; ++rh) {
+                        #pragma unroll
+                        for (int band = 0; band < bands; ++band)
+                            accumulate(acc[band][rh], first[rh], weights[slot][band], 0);
+                        #pragma unroll
+                        for (int band = 0; band < bands; ++band)
+                            accumulate(acc[band][rh], second[rh], weights[slot][band], 1);
+                    }
                 }
             }
             wait_global();
