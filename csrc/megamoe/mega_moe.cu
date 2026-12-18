@@ -158,7 +158,7 @@ __global__ void interleave_decode_weights(const PaletteFP8Vector* input, Palette
         #pragma unroll
         for (int f = 0; f < 4; ++f) {
             const int ordinary = ((expert * stages + stage) * 2 + f / 2) * panels + panel;
-            const int packed = Full::first(experts, expert, stage, panel) + Full::offset(f) + Full::lane_offset(lane);
+            const int packed = Full::first(experts, expert, stage, panel) + Full::offset(f, experts) + Full::lane_offset(lane);
             const auto raw = input[already_interleaved ? packed : (ordinary * 2 + f % 2) * 64 + lane];
             if constexpr (Compact) {
                 const auto code = encode_interleaved_fp8(raw, invalid);
@@ -170,7 +170,7 @@ __global__ void interleave_decode_weights(const PaletteFP8Vector* input, Palette
         }
         #pragma unroll
         for (int f = 0; f < Layout::planes; ++f)
-            output[dst + Layout::offset(f)] = words[f];
+            output[dst + Layout::offset(f, experts)] = words[f];
     }
     if constexpr (Compact) {
         if (__syncthreads_or(invalid) && threadIdx.x == 0) atomicExch(unsupported, 1);
@@ -179,14 +179,15 @@ __global__ void interleave_decode_weights(const PaletteFP8Vector* input, Palette
 
 static torch::Tensor pack_interleaved_decode(const torch::Tensor& weight, bool compact) {
     TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == torch::kFloat8_e4m3fn &&
-                weight.is_contiguous() && weight.dim() == 7 && (weight.size(0) == 52 || weight.size(0) == 20) &&
+                weight.is_contiguous() && weight.dim() == 7 &&
+                weight.size(0) > 0 && weight.size(0) <= kMaxExpertsPerRank &&
                 ((weight.size(1) == 80 && weight.size(2) == 144) ||
                  (weight.size(1) == 36 && weight.size(2) == 160)) &&
                 ((weight.size(3) == 2 && weight.size(4) == 4) ||
                  (weight.size(3) == 4 && weight.size(4) == 2)) &&
                 weight.size(5) == 16 && weight.size(6) == 16 &&
                 reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
-                "Interleaved decode requires aligned V4.1 EPLB FP8 pair32 weights");
+                "Interleaved decode requires aligned V4.1 FP8 pair32 weights");
     const bool interleaved = weight.size(3) == 4;
     if (!compact && interleaved) return weight;
     const c10::cuda::CUDAGuard guard(weight.device());
@@ -726,8 +727,8 @@ static void fp8_mega_moe_launch(
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
     const bool interleaved = pair32_weights && l1_sizes[3] == 4;
     TORCH_CHECK(!interleaved || (!is_int8 && hidden == 5120 &&
-                (num_experts_per_rank == 52 || num_experts_per_rank == 20)),
-                "Interleaved pair32 requires V4.1 EPLB FP8 weights");
+                num_experts_per_rank > 0 && num_experts_per_rank <= kMaxExpertsPerRank),
+                "Interleaved pair32 requires V4.1 FP8 weights");
     const bool palette_l1 = pair32_weights && l1_sizes[6] == 12;
     const bool palette_l2 = l2_dim == 7 && l2_sizes[6] == 12;
     TORCH_CHECK(palette_l1 == palette_l2 && (!palette_l1 || !is_int8),
@@ -1947,7 +1948,7 @@ static void fp8_mega_moe_launch(
             } \
             if constexpr ((H_) == 5120 && (IH_) == 2304 && !(INT8_)) { \
                 if (interleaved) { \
-                    constexpr bool eplb = decode_pair32::direct_topology(TOPK_, EPR_, NR_); \
+                    constexpr bool eplb = decode_pair32::eplb_topology(TOPK_, EPR_, NR_); \
                     constexpr auto epr = eplb ? (EPR_) : 0; \
                     constexpr auto nr = eplb ? (NR_) : 0; \
                     decode_kernel = palette_l1 \
@@ -1955,7 +1956,7 @@ static void fp8_mega_moe_launch(
                             TOPK_, H_, IH_, epr, nr, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, false, true, true> \
                         : tail32::mega_moe_fp8_kernel_decode_tail32< \
                             TOPK_, H_, IH_, epr, nr, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, false, false, true>; \
-                    if constexpr (eplb && (BM_) == 16 && (PACKED_)) { \
+                    if constexpr ((BM_) == 16 && (PACKED_)) { \
                         if (direct_decode) { \
                             if (small_raw) { \
                                 launch_blocks = raw_grid.blocks; \

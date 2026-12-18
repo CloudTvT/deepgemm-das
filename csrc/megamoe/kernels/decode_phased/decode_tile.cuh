@@ -21,7 +21,7 @@
 // which is byte-identical to the w6-family `buffer_load_dwordx4` gather used
 // by csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.
 //
-// Interleaved V4.1 EPLB weights have a separate [4, 2] layout tag
+// Interleaved V4.1 weights have a separate [4, 2] layout tag
 // instead of [2, 4]. See decode_interleaved.cuh for their byte order.
 //
 // For GateUp (L1) tiles the N axis keeps SEPARATED halves:
@@ -155,7 +155,7 @@ __device__ __forceinline__ void load_weights(
         const int first = __builtin_amdgcn_readfirstlane(Layout::first(experts, expert, stage, n32) * 16);
         #pragma unroll
         for (int f = 0; f < 4; ++f) {
-            const int stripe = first + Layout::offset(f) * 16;
+            const int stripe = first + Layout::offset(f, experts) * 16;
             asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
                          : "=v"(packet.fragments[f].words)
                          : "v"(Layout::lane_offset(lane) * 16), "s"(weights), "s"(stripe) : "memory");
@@ -186,7 +186,7 @@ __device__ __forceinline__ void load_weights(
         U32x4 words[3];
         #pragma unroll
         for (int i = 0; i < 3; ++i) {
-            const int stripe = first + Layout::offset(i) * 16;
+            const int stripe = first + Layout::offset(i, experts) * 16;
             asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
                          : "=v"(words[i]) : "v"(Layout::lane_offset(lane) * 16), "s"(weights), "s"(stripe) : "memory");
         }
@@ -330,7 +330,7 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
           int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false,
-          bool Interleaved = false, bool PrivateA = false>
+          bool Interleaved = false, bool PrivateA = false, int StaticExperts = 0>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
@@ -385,7 +385,22 @@ __device__ __forceinline__ void tile(
     constexpr bool single_prefetch = Interleaved;
     auto* shared = reinterpret_cast<int8_t*>(scratch) + (PrivateA ? wave : partition) * 2 * activation_bytes;
     const auto lhs = resource(matrix_a, valid_rows * K);
-    const auto rhs = resource(matrix_b, N * K / 4 * (Compact ? 3 : 4) * (Interleaved ? experts : 1));
+    int visible_experts = experts;
+    if constexpr (Interleaved && StaticExperts == 0) {
+        // Rebase the descriptor, keeping the remaining count for the final
+        // partial slab. Removing whole windows preserves plane_width().
+        constexpr int window = InterleavedLayout<N, Compact>::window;
+        if (experts > window) {
+            const int base = expert & -window;
+            matrix_b += static_cast<int64_t>(base) * (N * K / 4 * (Compact ? 3 : 4));
+            expert -= base;
+            experts -= base;
+            visible_experts = experts < window ? experts : window;
+        }
+    } else if constexpr (Interleaved) {
+        static_assert(StaticExperts <= InterleavedLayout<N, Compact>::window);
+    }
+    const auto rhs = resource(matrix_b, N * K / 4 * (Compact ? 3 : 4) * (Interleaved ? visible_experts : 1));
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
     const uint32_t a_first = lds + row * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second = lds + row * kStepK + ((panel + 4) ^ (row & 7)) * 16;
