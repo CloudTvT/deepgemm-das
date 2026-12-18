@@ -784,7 +784,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // exact count (1 for every <=64-expert topology shipped today); the
     // generic <0,0> fallback caps at kMaxExpertsPerLane, i.e. up to
     // kMaxExpertsPerRank experts/rank.
-    constexpr uint32_t kExpertsPerLane = Interleaved ? 1u :
+    constexpr uint32_t kExpertsPerLane = Direct ? 1u :
         (kNumExpertsPerRank != 0)
             ? (kNumExpertsPerRank + kWarpSize - 1) / kWarpSize
             : static_cast<uint32_t>(kMaxExpertsPerLane);
@@ -938,8 +938,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // expert. Reserve whole blocks for each expert from that allowance.
     // With fixed placement we can fetch the token in the routing pass.
     constexpr uint32_t fixed_rows = rows == 16 ? 32 : 96;
-    static_assert(!Interleaved || (fixed_rows < kMaxCandidateBlockM && fixed_rows % rows == 0 &&
-                                   kExpertsPerLane == 1 && overlap));
+    static_assert(!Interleaved || (fixed_rows < kMaxCandidateBlockM && fixed_rows % rows == 0 && overlap));
     // Decode owns the local metadata area. Its base follows whole 384-row
     // pool blocks. Cache one aligned destination per row for the fixed grid.
     static_assert(sizeof(TokenSrcMetadata) >= sizeof(uintptr_t));
@@ -1048,7 +1047,14 @@ void mega_moe_fp8_kernel_decode_tail32(
     if constexpr (Interleaved) {
         const uint32_t count = lane < experts_per_rank
             ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
-        dense_pool = __ballot(count > fixed_rows) != 0;
+        bool overflow = count > fixed_rows;
+        #pragma unroll
+        for (uint32_t s = 1; s < kExpertsPerLane; ++s) {
+            const uint32_t e = s * kWarpSize + lane;
+            if (e < experts_per_rank)
+                overflow |= *workspace.get_expert_recv_count_sum_ptr(e) > fixed_rows;
+        }
+        dense_pool = __ballot(overflow) != 0;
     }
     if (dense_pool) {
         // Replay the saved routes for arbitrary counts, including experts
@@ -1084,13 +1090,17 @@ void mega_moe_fp8_kernel_decode_tail32(
                 return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
             });
         if constexpr (Interleaved) {
-            if (!dense_pool) g1_fold.group_start[0] = lane * (fixed_rows / rows);
+            if (!dense_pool) {
+                #pragma unroll
+                for (uint32_t s = 0; s < kExpertsPerLane; ++s)
+                    g1_fold.group_start[s] = (s * kWarpSize + lane) * (fixed_rows / rows);
+            }
         }
         const uint32_t total = g1_fold.total_tiles;
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA>(
+                                false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA, kNumExpertsPerRank>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
                     l1_weights + static_cast<uint64_t>(Interleaved ? 0u : tile.expert) * (2 * intermediate * hidden / 4 * (Compact ? 3 : 4)),
@@ -1263,7 +1273,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                         scatter = reinterpret_cast<int4*>(scatter_rows[gemm_tile.pool_row + first_row]);
                 }
                 decode_pair32::tile<hidden, intermediate, columns, false, false, math_waves,
-                                    false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA>(
+                                    false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA, kNumExpertsPerRank>(
                     reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
                     slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
                     l2_weights + static_cast<uint64_t>(Interleaved ? 0u : gemm_tile.expert) * (hidden * intermediate / 4 * (Compact ? 3 : 4)),
@@ -1397,7 +1407,7 @@ void mega_moe_fp8_kernel_decode_tail32(
 template <uint32_t TopK, uint32_t Experts, uint32_t CUs, uint32_t Capacity>
 inline auto select_small_decode(bool compact, bool private_a)
     -> decltype(&mega_moe_fp8_kernel_decode_tail32<TopK, 5120, 2304, Experts, 8, 3 * CUs, 16>) {
-    static_assert(decode_pair32::direct_topology(TopK, Experts, 8));
+    static_assert(Experts == 0 || decode_pair32::direct_topology(TopK, Experts, 8));
     static_assert(decode_pair32::direct_capacity(Capacity));
     constexpr auto grid = decode_pair32::small_raw_grid(TopK, CUs);
     constexpr uint32_t blocks = 3u * CUs;

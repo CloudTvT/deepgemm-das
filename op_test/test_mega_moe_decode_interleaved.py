@@ -1,11 +1,11 @@
-"""Graph replay regression for V4.1 EPLB decode with fixed expert placement.
+"""Graph replay regression for V4.1 decode with fixed expert placement.
 
 Run one shape, capacity and route per process group, for example
 
     MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 MEGAMOE_W8A8_DECODE_INTERLEAVE=1 \
     MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1 DG_MAX_TOKENS=4096 \
     DG_TOKEN_COUNTS=0,1,16,31,32,33,96,256 DG_HOT_MULT=2 \
-    python3 test_mega_moe_decode_interleaved.py 6
+    python3 test_mega_moe_decode_interleaved.py 6 --experts-per-rank 67
 
 Unset COMPACT_CARRIER to test full-byte packing. The ordinary pair32 result
 is the bitwise oracle. Use test_mega_moe_fp8.py for the framework reference
@@ -112,20 +112,19 @@ def _routes(rank, counts, topk, experts):
                   f"MULT={rows[0].item() * world / rows.sum().item():.4f}x", flush=True)
     else:
         dest = slot % world
-    # Restrict to topk local experts so a hot expert overflows the fixed
-    # 32/96-row reservation even with small batches.
-    ids = (dest * experts + slot % topk).view(-1, topk)
+    # Use the final experts to exercise a partial slab and the last fold
+    # slot, including replay when a hot expert exceeds its row reservation.
+    ids = (dest * experts + (experts - topk) + slot % topk).view(-1, topk)
     weights = torch.randn(ids.shape, device=device).softmax(dim=-1)
     return ids, weights
 
 
-def _worker(rank, topk, counts, capacity):
+def _worker(rank, topk, counts, capacity, experts):
     import deepgemm.mega as mega
 
     torch.cuda.set_device(rank)
     torch.manual_seed(int(os.getenv("DG_SEED", "20261208")) + rank)
     dist.init_process_group("nccl", rank=rank, world_size=len(counts))
-    experts = 52 if topk == 6 else 20
     buf = mega.get_symm_buffer_for_mega_moe(
         dist.group.WORLD, experts * len(counts), capacity, topk, 5120, 2304)
     assert buf.decode
@@ -179,11 +178,17 @@ def _worker(rank, topk, counts, capacity):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("topk", type=int, choices=(3, 6))
+    parser.add_argument("--experts-per-rank", type=int, help="defaults to the EPLB topology")
     args = parser.parse_args()
+    experts = args.experts_per_rank
+    if experts is None:
+        experts = 52 if args.topk == 6 else 20
+    if not args.topk <= experts <= 256:
+        parser.error("this routing fixture needs topk to 256 experts per rank")
     counts = tuple(map(int, os.getenv("DG_TOKEN_COUNTS", "0,1,8,16,24,30,31,32").split(",")))
     capacity = int(os.getenv("DG_MAX_TOKENS", str(max(1, max(counts)))))
     assert len(counts) in (4, 8) and min(counts) >= 0 and capacity >= max(1, max(counts))
     assert os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29500")
-    mp.spawn(_worker, args=(args.topk, counts, capacity), nprocs=len(counts), join=True)
+    mp.spawn(_worker, args=(args.topk, counts, capacity, experts), nprocs=len(counts), join=True)

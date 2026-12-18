@@ -142,7 +142,7 @@ def _require_fabric_support() -> None:
 #                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
 #   MEGAMOE_W8A8_DECODE_INTERLEAVE=1
-#                              interleave V4.1 EPLB weights at load time.
+#                              interleave V4.1 weights at load time.
 #                              Requires fixed expert placement.
 #   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
 #                              store compact FP8 payloads in shape-preserving
@@ -1048,7 +1048,8 @@ def transform_weights_for_mega_moe(
     singleton layout tag. L2 uses ordinary w6.
 
     Setting ``MEGAMOE_W8A8_DECODE_INTERLEAVE=1`` before import
-    interleaves V4.1 EPLB weights across experts. This requires fixed placement.
+    interleaves V4.1 weights across experts for any supported local expert
+    count. This requires fixed placement after packing.
     Do not swap individual experts after packing. The uncompressed tensor
     has shape [E, K/64, N/32, 4, 2, 16, 16] and preserves all FP8 bits.
     When compact FP8 is enabled, layers outside the lossless palette
@@ -1232,7 +1233,7 @@ def _can_interleave_decode(l1: torch.Tensor, l2: torch.Tensor) -> bool:
     return (
         hasattr(_C, "_pack_interleaved_decode")
         and l1.dim() == l2.dim() == 7
-        and l1.shape[0] == l2.shape[0] and l1.shape[0] in (20, 52)
+        and l1.shape[0] == l2.shape[0] and 0 < l1.shape[0] <= _DECODE_MAX_EXPERTS_PER_RANK
         and l1.shape[1:3] == (80, 144) and l2.shape[1:3] == (36, 160)
         and l1.shape[3:] == l2.shape[3:]
         and l1.shape[3:] in ((2, 4, 16, 16), (4, 2, 16, 16))
