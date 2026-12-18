@@ -41,6 +41,7 @@
 #include "kernels/workspace.cuh"
 #include "kernels/buffer_layout.cuh"
 #include "kernels/activation_device.cuh"
+#include "kernels/decode_phased/decode_interleaved.cuh"
 
 // Kernel build selection: skip low-latency or high-throughput template
 // instantiations via DG_MEGA_SKIP_LL / DG_MEGA_SKIP_HT (set by setup.py
@@ -116,6 +117,105 @@ static torch::Tensor pack_decode_palette(const torch::Tensor& weight) {
     TORCH_CHECK(status == hipSuccess, "palette packing failed: ", hipGetErrorString(status));
     return invalid.item<int>() == 0 ? packed : weight;
 }
+
+// Store the six-bit selectors of words 0..2 directly. Distribute word 3
+// over their three spare two-bit fields, independently for each byte.
+__device__ inline PaletteFP8Vector encode_interleaved_fp8(PaletteFP8Vector raw, bool& invalid) {
+    PaletteFP8Vector code{};
+    #pragma unroll
+    for (int word = 0; word < 4; ++word) {
+        #pragma unroll
+        for (int shift = 0; shift < 32; shift += 8) {
+            const uint32_t value = (raw[word] >> shift) & 255u;
+            const uint32_t base = value & 0x47u;
+            invalid |= base != 0 && base != 65 && base != 66 && base != 70;
+            const uint32_t selector = base == 65 ? 1u : base == 66 ? 2u : base == 70 ? 3u : 0u;
+            code[word] |= (selector | ((value >> 5) & 4u) | (value & 0x38u)) << shift;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 3; ++i)
+        code[i] |= (code[3] << (6 - i * 2)) & 0xc0c0c0c0u;
+    return code;
+}
+
+template <int N, bool Compact>
+__global__ void interleave_decode_weights(const PaletteFP8Vector* input, PaletteFP8Vector* output,
+                                           int packets, bool already_interleaved, int* unsupported) {
+    using Layout = decode_pair32::InterleavedLayout<N, Compact>;
+    using Full = decode_pair32::InterleavedLayout<N, false>;
+    constexpr int panels = Layout::panels;
+    constexpr int stages = Layout::stages;
+    const int experts = packets / (64 * panels * stages);
+    bool invalid = false;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < packets; i += blockDim.x * gridDim.x) {
+        const int lane = i % 64;
+        const int panel = i / 64 % panels;
+        const int stage = i / (64 * panels) % stages;
+        const int expert = i / (64 * panels * stages);
+        const int dst = Layout::first(experts, expert, stage, panel) + Layout::lane_offset(lane);
+        PaletteFP8Vector words[Layout::planes];
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const int ordinary = ((expert * stages + stage) * 2 + f / 2) * panels + panel;
+            const int packed = Full::first(experts, expert, stage, panel) + Full::offset(f) + Full::lane_offset(lane);
+            const auto raw = input[already_interleaved ? packed : (ordinary * 2 + f % 2) * 64 + lane];
+            if constexpr (Compact) {
+                const auto code = encode_interleaved_fp8(raw, invalid);
+                #pragma unroll
+                for (int j = 0; j < 3; ++j) words[j][f] = code[j];
+            } else {
+                words[f] = raw;
+            }
+        }
+        #pragma unroll
+        for (int f = 0; f < Layout::planes; ++f)
+            output[dst + Layout::offset(f)] = words[f];
+    }
+    if constexpr (Compact) {
+        if (__syncthreads_or(invalid) && threadIdx.x == 0) atomicExch(unsupported, 1);
+    }
+}
+
+static torch::Tensor pack_interleaved_decode(const torch::Tensor& weight, bool compact) {
+    TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == torch::kFloat8_e4m3fn &&
+                weight.is_contiguous() && weight.dim() == 7 && (weight.size(0) == 52 || weight.size(0) == 20) &&
+                ((weight.size(1) == 80 && weight.size(2) == 144) ||
+                 (weight.size(1) == 36 && weight.size(2) == 160)) &&
+                ((weight.size(3) == 2 && weight.size(4) == 4) ||
+                 (weight.size(3) == 4 && weight.size(4) == 2)) &&
+                weight.size(5) == 16 && weight.size(6) == 16 &&
+                reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+                "Interleaved decode requires aligned V4.1 EPLB FP8 pair32 weights");
+    const bool interleaved = weight.size(3) == 4;
+    if (!compact && interleaved) return weight;
+    const c10::cuda::CUDAGuard guard(weight.device());
+    auto sizes = weight.sizes().vec();
+    sizes[3] = 4;
+    sizes[4] = 2;
+    sizes[6] = compact ? 12 : 16;
+    auto packed = torch::empty(sizes, weight.options());
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto invalid = compact ? torch::zeros({1}, weight.options().dtype(torch::kInt)) : torch::Tensor();
+    auto launch = [&](auto n, auto enable_compact) {
+        hipLaunchKernelGGL((interleave_decode_weights<decltype(n)::value, decltype(enable_compact)::value>),
+                           dim3(512), dim3(256), 0, stream,
+                           reinterpret_cast<const PaletteFP8Vector*>(weight.data_ptr()),
+                           reinterpret_cast<PaletteFP8Vector*>(packed.data_ptr()),
+                           static_cast<int>(weight.numel() / 64), interleaved,
+                           compact ? invalid.data_ptr<int>() : nullptr);
+    };
+    auto pack = [&](auto n) {
+        if (compact) launch(n, std::true_type{});
+        else launch(n, std::false_type{});
+    };
+    if (weight.size(2) == 144) pack(std::integral_constant<int, 4608>{});
+    else pack(std::integral_constant<int, 5120>{});
+    const auto status = hipGetLastError();
+    TORCH_CHECK(status == hipSuccess, "Interleaved FP8 packing failed: ", hipGetErrorString(status));
+    return compact && invalid.item<int>() != 0 ? weight : packed;
+}
+
 #endif
 
 // ============================================================================
@@ -624,6 +724,10 @@ static void fp8_mega_moe_launch(
     // the L1 w6 weight with a trailing singleton dimension.
     const bool adjacent_gate_up = l1_dim == 7 && l1_sizes[6] == 1;
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
+    const bool interleaved = pair32_weights && l1_sizes[3] == 4;
+    TORCH_CHECK(!interleaved || (!is_int8 && hidden == 5120 &&
+                (num_experts_per_rank == 52 || num_experts_per_rank == 20)),
+                "Interleaved pair32 requires V4.1 EPLB FP8 weights");
     const bool palette_l1 = pair32_weights && l1_sizes[6] == 12;
     const bool palette_l2 = l2_dim == 7 && l2_sizes[6] == 12;
     TORCH_CHECK(palette_l1 == palette_l2 && (!palette_l1 || !is_int8),
@@ -698,16 +802,20 @@ static void fp8_mega_moe_launch(
     // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
     // validated here; a wrong layout would silently produce garbage otherwise.
     if (pair32_weights) {
-        auto check_pair32 = [palette_l1](const torch::Tensor& w, const char* tag,
+        TORCH_CHECK(!interleaved || intermediate_hidden == 2304,
+                    "Interleaved pair32 requires V4.1 intermediate size 2304");
+        auto check_pair32 = [palette_l1, interleaved](const torch::Tensor& w, const char* tag,
                                int64_t experts, int64_t n, int64_t k) {
             const auto s = w.sizes();
             const int64_t bytes_per_packet = palette_l1 ? 12 : 16;
             TORCH_CHECK(s[0] == experts && s[1] == k / 64 && s[2] == n / 32 &&
-                        s[3] == 2 && s[4] == 4 && s[5] == 16 && s[6] == bytes_per_packet
-                        && (!palette_l1 || w.is_contiguous()),
-                        tag, " weights must use the pair32 layout "
-                        "[E, K/64, N/32, 2, 4, 16, bytes_per_packet] = [",
-                        experts, ",", k / 64, ",", n / 32, ",2,4,16,", bytes_per_packet, "], got [",
+                        s[3] == (interleaved ? 4 : 2) && s[4] == (interleaved ? 2 : 4) &&
+                        s[5] == 16 && s[6] == bytes_per_packet &&
+                        (!(palette_l1 || interleaved) || w.is_contiguous()) &&
+                        (!interleaved || reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0),
+                        tag, " weights must use aligned ", interleaved ? "interleaved " : "",
+                        "pair32 layout [", experts, ",", k / 64, ",", n / 32,
+                        interleaved ? ",4,2,16," : ",2,4,16,", bytes_per_packet, "], got [",
                         s[0], ",", s[1], ",", s[2], ",", s[3], ",", s[4], ",",
                         s[5], ",", s[6], "]");
         };
@@ -923,6 +1031,11 @@ static void fp8_mega_moe_launch(
     uint32_t decode_bm32_min_tokens = 96;
     if (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) {
         decode_bm32_min_tokens = 64;
+    } else if (interleaved && num_sms == 64 && num_ranks == 8 && num_topk == 3 &&
+               num_experts_per_rank == 20 && hidden == 5120 && intermediate_hidden == 2304) {
+        // V4.1 EPLB: at 80 tokens a 2x hot rank averages 24 rows per expert.
+        // BM32 avoids a second BM16 tile for most of these experts.
+        decode_bm32_min_tokens = 80;
     } else if (num_sms == 64 && num_ranks == 8 && hidden == 5120 &&
                intermediate_hidden == 2304 &&
                ((num_topk == 6 && num_experts_per_rank == 48) ||
@@ -943,8 +1056,17 @@ static void fp8_mega_moe_launch(
         }
         return tokens >= decode_bm32_min_tokens ? 32 : 16;
     }();
+    const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT");
+    const bool packed_decode = !decode_variant || std::strcmp(decode_variant, "phased") != 0;
+    const bool specialized_decode = packed_decode && interleaved && decode_bm == 16 &&
+        decode_pair32::direct_topology(num_topk, num_experts_per_rank, num_ranks);
+    const bool decode_private_a = specialized_decode && palette_l1 && num_tokens <= 4;
+    const bool direct_decode = specialized_decode && num_tokens <= 32 &&
+        decode_pair32::direct_capacity(num_max_tokens_per_rank);
+    const bool small_raw = direct_decode && !palette_l1;
+    const auto raw_grid = decode_pair32::small_raw_grid(num_topk, num_sms);
     const size_t smem_bytes_decode =
-        static_cast<size_t>(decode_bm) * 256 * sizeof(hip_bfloat16);
+        static_cast<size_t>(decode_bm) * (decode_private_a ? 512 : 256) * sizeof(hip_bfloat16);
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
     // already sized/packed from the same env/capacity+shape decision, so
     // switching the backend here on capacity alone would desynchronise them.
@@ -1329,9 +1451,9 @@ static void fp8_mega_moe_launch(
     size_t cfg_smem;
 #if !defined(DG_MEGA_SKIP_HT) && !defined(DG_MEGA_SKIP_LL)
     if (use_decode_phased) {
-        // 16/32/48-row tiles, 256-wide G2, 4 waves (BM16/32) or 8 (BM48).
-        cfg_bm = decode_bm; cfg_bn = 256; cfg_lb = decode_bm == 48 ? 512 : 256;
-        cfg_math = decode_bm == 48 ? 8 : 4; cfg_smem = smem_bytes_decode;
+        // BN denotes G2 width. Report G1 separately when logging decode.
+        cfg_bm = decode_bm; cfg_bn = interleaved && decode_bm < 48 ? 128 : 256; cfg_lb = decode_bm == 48 ? 512 : 256;
+        cfg_math = cfg_lb / 64; cfg_smem = smem_bytes_decode;
     } else if (use_ht) {
         cfg_bm = block_m_ht; cfg_bn = block_n_ht; cfg_lb = ht_lb;
         cfg_math = (block_m_ht == 64 && block_n_ht == 256) ? 4
@@ -1348,8 +1470,8 @@ static void fp8_mega_moe_launch(
     cfg_smem = smem_bytes_ht;
 #else
     if (use_decode_phased) {
-        cfg_bm = decode_bm; cfg_bn = 256; cfg_lb = decode_bm == 48 ? 512 : 256;
-        cfg_math = decode_bm == 48 ? 8 : 4; cfg_smem = smem_bytes_decode;
+        cfg_bm = decode_bm; cfg_bn = interleaved && decode_bm < 48 ? 128 : 256; cfg_lb = decode_bm == 48 ? 512 : 256;
+        cfg_math = cfg_lb / 64; cfg_smem = smem_bytes_decode;
     } else {
         cfg_bm = block_m_tile; cfg_bn = 256; cfg_lb = ll_lb;
         cfg_math = n_math; cfg_smem = smem_bytes_ll;
@@ -1381,13 +1503,25 @@ static void fp8_mega_moe_launch(
         ? cfg_log
         : (std::getenv("DG_MEGA_CFG_VERBOSE") ? stderr : nullptr);
     if (cfg_out) {
+        const bool wide = small_raw && raw_grid.waves == 8;
+        if (wide) {
+            cfg_bn = 256;
+            cfg_math = 8;
+            cfg_lb = 512;
+        }
+        const bool wide_g1 = wide || (interleaved && palette_l1 && !decode_private_a) ||
+                             (decode_bm == 48 && (interleaved || palette_l1));
+        const int g1_bn = wide_g1 ? 256 : 128;
+        const int decode_grid = small_raw ? raw_grid.blocks :
+            num_sms * (decode_bm == 48 ? kDecodeBM48CTAsPerCU : 3);
         fprintf(cfg_out,
                 "[cfg] rank=%d/%d tokens=%lld max=%lld all=%lld expected=%.1f "
                 "experts=%d(%d/rank) topk=%d hidden=%d ih=%d int8=%d "
                 "clamp=%.4g fast_math=%d -> %s BM%d%s BN%d ndisp=%d sms=%d "
                 "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
                 "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s "
-                "decode_weight_bits=%d\n",
+                "decode_weight_bits=%d decode_interleaved=%d decode_g1_bn=%d decode_g2_bn=%d "
+                "decode_grid=%d decode_fixed32=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1412,7 +1546,9 @@ static void fp8_mega_moe_launch(
                 static_cast<int>(ht_full_row && fast_math),
                 static_cast<int>(ht_full_row && cfg_bn == 768),
                 combine_return == HTCombineReturn::Int8 ? "int8" : "off",
-                use_decode_phased ? (palette_l1 ? 6 : 8) : 0);
+                use_decode_phased ? (palette_l1 ? 6 : 8) : 0, static_cast<int>(interleaved),
+                use_decode_phased ? g1_bn : 0, use_decode_phased ? cfg_bn : 0,
+                use_decode_phased ? decode_grid : 0, static_cast<int>(direct_decode));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1783,13 +1919,13 @@ static void fp8_mega_moe_launch(
         do { \
             constexpr uint32_t decode_ctas_per_cu = \
                 (BM_) == 48 ? kDecodeBM48CTAsPerCU : 3u; \
-            constexpr uint32_t decode_threads = (BM_) == 48 ? 512u : 256u; \
+            uint32_t decode_threads = (BM_) == 48 ? 512u : 256u; \
             constexpr uint32_t decode_blocks = \
                 decode_ctas_per_cu * static_cast<uint32_t>(NUM_SMS); \
             static_assert(decode_blocks % decode_ctas_per_cu == 0 && decode_blocks <= 65535u, \
                           "decode grid must be a multiple of its CTAs/CU"); \
-            constexpr size_t decode_smem = \
-                static_cast<size_t>(BM_) * 256 * sizeof(hip_bfloat16); \
+            const size_t decode_smem = smem_bytes_decode; \
+            uint32_t launch_blocks = decode_blocks; \
             auto decode_kernel = mega_moe_fp8_kernel_decode_phased< \
                 TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>; \
             const bool palette_tail = palette_l1 && ((BM_) == 16) && num_tokens <= 32; \
@@ -1809,14 +1945,41 @@ static void fp8_mega_moe_launch(
                     } \
                 } \
             } \
+            if constexpr ((H_) == 5120 && (IH_) == 2304 && !(INT8_)) { \
+                if (interleaved) { \
+                    constexpr bool eplb = decode_pair32::direct_topology(TOPK_, EPR_, NR_); \
+                    constexpr auto epr = eplb ? (EPR_) : 0; \
+                    constexpr auto nr = eplb ? (NR_) : 0; \
+                    decode_kernel = palette_l1 \
+                        ? tail32::mega_moe_fp8_kernel_decode_tail32< \
+                            TOPK_, H_, IH_, epr, nr, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, false, true, true> \
+                        : tail32::mega_moe_fp8_kernel_decode_tail32< \
+                            TOPK_, H_, IH_, epr, nr, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, false, false, true>; \
+                    if constexpr (eplb && (BM_) == 16 && (PACKED_)) { \
+                        if (direct_decode) { \
+                            if (small_raw) { \
+                                launch_blocks = raw_grid.blocks; \
+                                decode_threads = raw_grid.waves * kWarpSize; \
+                            } \
+                            decode_kernel = num_max_tokens_per_rank == 32 \
+                                ? tail32::select_small_decode<TOPK_, epr, NUM_SMS, 32>(palette_l1, decode_private_a) \
+                                : tail32::select_small_decode<TOPK_, epr, NUM_SMS, 4096>(palette_l1, decode_private_a); \
+                        } else if (decode_private_a) { \
+                            decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
+                                TOPK_, H_, IH_, epr, nr, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, false, true, true, 0, true>; \
+                        } \
+                    } \
+                } \
+            } \
+            const int required = (launch_blocks + (NUM_SMS) - 1) / (NUM_SMS); \
             int decode_resident = 0; \
             TORCH_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor( \
                             &decode_resident, decode_kernel, decode_threads, decode_smem) == hipSuccess \
-                        && decode_resident >= static_cast<int>(decode_ctas_per_cu), \
-                        "decode phased kernel needs ", decode_ctas_per_cu, \
+                        && decode_resident >= required, \
+                        "decode phased kernel needs ", required, \
                         " resident CTAs per CU (got ", decode_resident, ")"); \
-            uint64_t* decode_prof = mega_moe_prof_ptr(decode_blocks, y.options()); \
-            hipLaunchKernelGGL(decode_kernel, dim3(decode_blocks), dim3(decode_threads), \
+            uint64_t* decode_prof = mega_moe_prof_ptr(launch_blocks, y.options()); \
+            hipLaunchKernelGGL(decode_kernel, dim3(launch_blocks), dim3(decode_threads), \
                                decode_smem, stream, \
                                DG_MEGA_LAUNCH_ARGS, decode_prof); \
         } while (0)
@@ -1825,8 +1988,7 @@ static void fp8_mega_moe_launch(
     // Step5 baseline for same-run A/B.
     #define DG_MEGA_DECODE_LAUNCH_SCHED(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, INT8_) \
         do { \
-            const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT"); \
-            if (decode_variant != nullptr && std::strcmp(decode_variant, "phased") == 0) { \
+            if (!packed_decode) { \
                 DG_MEGA_DECODE_LAUNCH(NUM_SMS, TOPK_, H_, IH_, EPR_, NR_, BM_, \
                     DecodeG1Schedule::Narrow, false, false, INT8_); \
             } else { \
@@ -2249,6 +2411,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if !defined(DG_MEGA_SKIP_DECODE)
     m.def("_pack_decode_palette", &pack_decode_palette);
+    m.def("_pack_interleaved_decode", &pack_interleaved_decode);
 #endif
     m.def("mega_moe_prof_fetch", &mega_moe_prof_fetch,
           "Fetch the DG_MEGA_PROF per-block phase buffer (int64[num_sms*16])");

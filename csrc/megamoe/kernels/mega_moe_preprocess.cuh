@@ -9,6 +9,7 @@
 //
 
 #include <cstdint>
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 #include "params.h"
 #include "decode_phased/decode_quant.cuh"
@@ -110,7 +111,7 @@ __device__ static inline void stage_topk_route(
 //   One block per row (token).
 // ============================================================================
 
-template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16, bool kIsInt8 = false>
+template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16, bool kIsInt8 = false, int FixedHidden = 0>
 __global__ __launch_bounds__(Threads)
 void mega_moe_preprocess_kernel(
     const uint16_t* __restrict__ x_bf16,
@@ -121,7 +122,7 @@ void mega_moe_preprocess_kernel(
     int64_t* __restrict__ out_topk_idx,
     float* __restrict__ out_topk_weights,
     const int rows,
-    const int hidden,
+    const int runtime_hidden,
     const int topk) {
 #if !defined(__gfx938__)
     // MegaMoE device code is gfx938-only; empty stub for other archs.
@@ -130,7 +131,8 @@ void mega_moe_preprocess_kernel(
     static_assert(Threads % kWarpSize == 0,
                   "Threads must tile whole waves for wave_maxes");
     __shared__ float wave_maxes[Threads / kWarpSize];
-    __shared__ float row_inv_scale;
+    constexpr int waves = Threads / kWarpSize;
+    const int hidden = FixedHidden ? FixedHidden : runtime_hidden;
 
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows)
@@ -140,17 +142,17 @@ void mega_moe_preprocess_kernel(
     const int64_t x_row_offset = static_cast<int64_t>(row) * hidden;
     const int64_t topk_row_offset = static_cast<int64_t>(row) * topk;
 
-    // Stage topk idx/weights (first topk threads)
-    if (tid < topk) {
-        const int64_t route_offset = topk_row_offset + tid;
-        stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
-            topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset);
-    }
+    auto stage_route = [&]() {
+        if (tid < topk)
+            stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
+                topk_idx, topk_weights, out_topk_idx, out_topk_weights, topk_row_offset + tid);
+    };
+    if constexpr (!FixedHidden) stage_route();
 
     // Pass 1: compute row amax and cache x_bf16 in registers when hidden <= 8192
     // (unrolled compile-time iter lets all <=4 128-bit loads issue in parallel
     // with zero vmcnt(0) stalls between chunks and zero dynamic array muxing).
-    constexpr int kMaxRegIters = 4;
+    constexpr int kMaxRegIters = FixedHidden ? (FixedHidden + Threads * 8 - 1) / (Threads * 8) : 4;
     const bool use_reg_cache = (hidden <= Threads * 8 * kMaxRegIters);
     uint4 cached[kMaxRegIters];
 
@@ -164,6 +166,8 @@ void mega_moe_preprocess_kernel(
                     *reinterpret_cast<const uint4*>(x_bf16 + x_row_offset + col);
             }
         }
+        // Issue both 128-bit reads before waiting on the route loads.
+        if constexpr (FixedHidden) stage_route();
         #pragma unroll
         for (int iter = 0; iter < kMaxRegIters; ++iter) {
             const int col = tid * 8 + iter * (Threads * 8);
@@ -209,31 +213,38 @@ void mega_moe_preprocess_kernel(
         wave_maxes[tid / kWarpSize] = wave_max;
     __syncthreads();
 
-    if constexpr ((Threads / kWarpSize) == 4) {
-        if (tid == 0) {
-            const float4 wm = *reinterpret_cast<const float4*>(wave_maxes);
-            const float block_max = fmaxf(fmaxf(wm.x, wm.y), fmaxf(wm.z, wm.w));
-            constexpr float qmax = kIsInt8 ? 127.0f : 448.0f;
-            constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
-            const float clamped = fmaxf(block_max, kIsInt8 ? 1.0e-6f : 1.0e-4f);
-            out_scale[row] = clamped * kInvQmax;
-            row_inv_scale = qmax * __frcp_rn(clamped);
-        }
+    constexpr float qmax = kIsInt8 ? 127.0f : 448.0f;
+    constexpr float kInvQmax = 1.0f / qmax;
+    float inv_scale;
+    if constexpr (FixedHidden) {
+        // Replicate the short LDS reduction in each wave. The fixed-size
+        // decode tile can then quantize without a second block barrier.
+        float block_max = wave_max;
+        #pragma unroll
+        for (int i = 0; i < waves; ++i)
+            block_max = fmaxf(block_max, wave_maxes[i]);
+        const float clamped = fmaxf(block_max, kIsInt8 ? 1.0e-6f : 1.0e-4f);
+        if (tid == 0) out_scale[row] = clamped * kInvQmax;
+        inv_scale = qmax * __frcp_rn(clamped);
     } else {
-        float block_max = tid < (Threads / kWarpSize) ? wave_maxes[tid] : 0.0f;
-        if (tid < kWarpSize)
-            block_max = wave_reduce_max_64(block_max);
+        __shared__ float row_inv_scale;
+        float block_max = 0;
+        if constexpr (waves == 4) {
+            if (tid == 0) {
+                const float4 wm = *reinterpret_cast<const float4*>(wave_maxes);
+                block_max = fmaxf(fmaxf(wm.x, wm.y), fmaxf(wm.z, wm.w));
+            }
+        } else if (tid < kWarpSize) {
+            block_max = wave_reduce_max_64(tid < waves ? wave_maxes[tid] : 0.0f);
+        }
         if (tid == 0) {
-            constexpr float qmax = kIsInt8 ? 127.0f : 448.0f;
-            constexpr float kInvQmax = kIsInt8 ? (1.0f / 127.0f) : (1.0f / 448.0f);
             const float clamped = fmaxf(block_max, kIsInt8 ? 1.0e-6f : 1.0e-4f);
             out_scale[row] = clamped * kInvQmax;
             row_inv_scale = qmax * __frcp_rn(clamped);
         }
+        __syncthreads();
+        inv_scale = row_inv_scale;
     }
-    __syncthreads();
-
-    const float inv_scale = row_inv_scale;
 
     // Pass 2: quantize from register cache (or GMEM fallback) and write
     auto quant_write = [&](int col, const uint4& v) {
@@ -336,13 +347,15 @@ static inline void launch_mega_moe_preprocess(
                 "preprocess stages topk on the first topk threads; topk=", topk);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const dim3 grid(std::max(1, rows));
-    const dim3 block(kThreads);
+    const char* interleave = std::getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE");
+    const bool small_decode = rows <= 32 && hidden == 5120 && (topk == 6 || topk == 3) &&
+        interleave && interleave[0] == '1' && interleave[1] == '\0';
 
-#define LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, IS_INT8) \
+#define LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, IS_INT8, NT, FIXED_H) \
     do { \
         hipLaunchKernelGGL( \
-            (mega_moe_preprocess_kernel<kThreads, TOPK_I64, TOPK_W_BF16, IS_INT8>), \
-            grid, block, 0, stream, \
+            (mega_moe_preprocess_kernel<NT, TOPK_I64, TOPK_W_BF16, IS_INT8, FIXED_H>), \
+            grid, dim3(NT), 0, stream, \
             static_cast<const uint16_t*>(x_bf16), \
             topk_idx, topk_weights, \
             static_cast<uint8_t*>(out_fp8), \
@@ -352,16 +365,18 @@ static inline void launch_mega_moe_preprocess(
 
 #define LAUNCH_PREPROCESS_TOPK(TOPK_I64, TOPK_W_BF16) \
     do { \
-        if (!is_int8 && hidden == 5120 && topk == 6 && rows >= 1024) { \
+        if (is_int8) { \
+            LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, true, kThreads, 0); \
+        } else if (hidden == 5120 && topk == 6 && rows >= 1024) { \
             hipLaunchKernelGGL( \
                 (mega_moe_preprocess_fp8_5120<TOPK_I64, TOPK_W_BF16>), \
-                dim3((rows + 3) / 4), block, 0, stream, \
+                dim3((rows + 3) / 4), dim3(kThreads), 0, stream, \
                 static_cast<const uint16_t*>(x_bf16), topk_idx, topk_weights, \
                 static_cast<uint8_t*>(out_fp8), out_scale, out_topk_idx, out_topk_weights, rows); \
-        } else if (is_int8) { \
-            LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, true); \
+        } else if (small_decode) { \
+            LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, false, 320, 5120); \
         } else { \
-            LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, false); \
+            LAUNCH_PREPROCESS(TOPK_I64, TOPK_W_BF16, false, kThreads, 0); \
         } \
     } while (0)
 

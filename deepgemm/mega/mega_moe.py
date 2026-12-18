@@ -15,6 +15,7 @@ The implementation follows the SM90 MegaMoE single-kernel flow, with:
   - DeepEP warp_reduce for 64-lane reductions
 """
 
+import math
 import os
 import torch
 import torch.distributed as dist
@@ -139,6 +140,9 @@ def _require_fabric_support() -> None:
 #                              silently switch backends, because the weights
 #                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
+#   MEGAMOE_W8A8_DECODE_INTERLEAVE=1
+#                              interleave V4.1 EPLB weights at load time.
+#                              Requires fixed expert placement.
 #   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
 #                              store compact FP8 payloads in shape-preserving
 #                              pair32 tensors for fixed-placement inference.
@@ -158,6 +162,7 @@ _DECODE_MAX_EXPERTS_PER_RANK = 256
 _DECODE_PHASED_DEFAULT_THRESHOLD = 256
 _DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
+_DECODE_INTERLEAVE = os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
 _DECODE_COMPACT_CARRIER = os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1"
 # Capacity hint for APIs that run before a SymmBuffer exists (notably the
 # weight packer).  SymmBuffer also refreshes it, so late callers stay in sync.
@@ -1036,6 +1041,13 @@ def transform_weights_for_mega_moe(
     same-lane layout interleaves 16 gate/up channels and carries a trailing
     singleton layout tag. L2 uses ordinary w6.
 
+    Setting ``MEGAMOE_W8A8_DECODE_INTERLEAVE=1`` before import
+    interleaves V4.1 EPLB weights across experts. This requires fixed placement.
+    Do not swap individual experts after packing. The uncompressed tensor
+    has shape [E, K/64, N/32, 4, 2, 16, 16] and preserves all FP8 bits.
+    When compact FP8 is enabled, layers outside the lossless palette
+    still use the interleaved 8-bit layout on that rank.
+
     Setting ``MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1`` before import lets FP8
     phased decode store a lossless compact payload inside the original pair32
     allocation. Tensor shapes and scale tensors stay compatible with loaders
@@ -1177,11 +1189,18 @@ def transform_weights_for_mega_moe(
         pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
         l1_packed = pack(l1_weights.contiguous().clone())
         l2_packed = pack(l2_weights.contiguous().clone())
+        interleave_raw = fp8_weights and _DECODE_INTERLEAVE and _can_interleave_decode(l1_packed, l2_packed)
         if _DECODE_COMPACT_CARRIER and not is_int8:
             compact_l1, compact_l2 = compact_fp8_decode_weights(l1_packed, l2_packed)
             if compact_l1 is not l1_packed:
                 _store_compact_decode_payload(l1_packed, compact_l1)
                 _store_compact_decode_payload(l2_packed, compact_l2)
+                interleave_raw = False
+        if interleave_raw:
+            l1_packed = _C._pack_interleaved_decode(l1_packed, False)
+            l2_packed = _C._pack_interleaved_decode(l2_packed, False)
+            for packed in (l1_packed, l2_packed):
+                packed.untyped_storage()._deepgemm_decode_payload = (packed.numel(), tuple(packed.shape))
         if l1_sf is None and l2_sf is None:
             return l1_packed, l2_packed
         return (l1_packed, l1_sf), (l2_packed, l2_sf)
@@ -1201,6 +1220,17 @@ def transform_weights_for_mega_moe(
     if l1_sf is None and l2_sf is None:
         return l1_w6, l2_w6
     return (l1_w6, l1_sf), (l2_w6, l2_sf)
+
+
+def _can_interleave_decode(l1: torch.Tensor, l2: torch.Tensor) -> bool:
+    return (
+        hasattr(_C, "_pack_interleaved_decode")
+        and l1.dim() == l2.dim() == 7
+        and l1.shape[0] == l2.shape[0] and l1.shape[0] in (20, 52)
+        and l1.shape[1:3] == (80, 144) and l2.shape[1:3] == (36, 160)
+        and l1.shape[3:] == l2.shape[3:]
+        and l1.shape[3:] in ((2, 4, 16, 16), (4, 2, 16, 16))
+    )
 
 
 def _store_compact_decode_payload(carrier: torch.Tensor, packed: torch.Tensor) -> None:
@@ -1223,10 +1253,13 @@ def _decode_payload(weight: torch.Tensor) -> torch.Tensor:
     if layout is None:
         return weight
     original_numel, shape = layout
-    if (weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous()
-            or weight.storage_offset() != 0 or weight.numel() != original_numel):
-        raise ValueError("Compact decode storage requires a full contiguous FP8 weight alias")
-    payload = weight.view(-1)[:original_numel * 3 // 4].view(shape).detach()
+    if (weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous() or weight.storage_offset() != 0):
+        raise ValueError("Decode storage requires a contiguous FP8 alias at offset zero")
+    if tuple(weight.shape) == shape:
+        return weight
+    if weight.numel() != original_numel:
+        raise ValueError("Decode storage requires the full weight alias")
+    payload = weight.view(-1)[:math.prod(shape)].view(shape).detach()
     weight._deepgemm_decode_payload_view = payload
     return payload
 
@@ -1242,31 +1275,35 @@ def compact_fp8_decode_weights(
     Use this with callers that can store the smaller tensors and keep expert
     placement fixed, since encoding can succeed on only some ranks.
     """
-    if _DECODE_COMPACT_CARRIER:
-        payload_l1, payload_l2 = _decode_payload(l1), _decode_payload(l2)
-        if payload_l1 is not l1 or payload_l2 is not l2:
-            if payload_l1.shape[-1] != 12 or payload_l2.shape[-1] != 12:
+    original = l1, l2
+    if _DECODE_COMPACT_CARRIER or _DECODE_INTERLEAVE:
+        l1, l2 = _decode_payload(l1), _decode_payload(l2)
+        compact_l1 = l1.ndim == 7 and l1.shape[-1] == 12
+        compact_l2 = l2.ndim == 7 and l2.shape[-1] == 12
+        if compact_l1 or compact_l2:
+            if not (compact_l1 and compact_l2 and l1.shape[3:5] == l2.shape[3:5]):
                 raise ValueError("Compact decode weights require matching L1 and L2 payloads")
-            return payload_l1, payload_l2
+            return l1, l2
 
+    interleave = _can_interleave_decode(l1, l2) and (_DECODE_INTERLEAVE or l1.size(3) == 4)
     pack = getattr(_C, "_pack_decode_palette", None)
     if pack is None or any(
         weight.dtype != torch.float8_e4m3fn
         or not weight.is_cuda
         or not weight.is_contiguous()
         or weight.dim() != 7
-        or weight.shape[-4:] != (2, 4, 16, 16)
+        or (not interleave and weight.shape[-4:] != (2, 4, 16, 16))
         or weight.numel() == 0
         for weight in (l1, l2)
     ):
-        return l1, l2
+        return original
 
-    compact_l1 = pack(l1)
+    compact_l1 = _C._pack_interleaved_decode(l1, True) if interleave else pack(l1)
     if compact_l1.size(-1) == 16:
-        return l1, l2
-    compact_l2 = pack(l2)
+        return original
+    compact_l2 = _C._pack_interleaved_decode(l2, True) if interleave else pack(l2)
     if compact_l2.size(-1) == 16:
-        return l1, l2
+        return original
     return compact_l1, compact_l2
 
 
@@ -1663,7 +1700,7 @@ def fp8_mega_moe(
         l1_weights, l1_weights_sf = l1_weights
     if isinstance(l2_weights, tuple):
         l2_weights, l2_weights_sf = l2_weights
-    if _DECODE_COMPACT_CARRIER:
+    if _DECODE_COMPACT_CARRIER or _DECODE_INTERLEAVE:
         l1_weights = _decode_payload(l1_weights)
         l2_weights = _decode_payload(l2_weights)
     if num_experts is None:

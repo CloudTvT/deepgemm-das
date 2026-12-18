@@ -21,6 +21,9 @@
 // which is byte-identical to the w6-family `buffer_load_dwordx4` gather used
 // by csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32.
 //
+// Interleaved V4.1 EPLB weights have a separate [4, 2] layout tag
+// instead of [2, 4]. See decode_interleaved.cuh for their byte order.
+//
 // For GateUp (L1) tiles the N axis keeps SEPARATED halves:
 //   columns [0, N/2) = gate, columns [N/2, N) = up.
 // The MegaMoE w6 packer interleaves gate/up with granularity 8 instead, so a
@@ -29,6 +32,7 @@
 
 #include <type_traits>
 #include "activation_device.cuh"
+#include "decode_interleaved.cuh"
 #include "params.h"
 
 namespace deep_gemm::mega::hcu::decode_pair32 {
@@ -57,6 +61,31 @@ struct CompactWeightPacket {
     CompactFragment fragments[4];
 };
 
+// Undo the fourth word distributed across bits 6 and 7 of each byte.
+__device__ __forceinline__ uint32_t expand_byte_selector(uint32_t code) {
+    const uint32_t base = __builtin_amdgcn_perm(
+        0xc6c2c180u, 0x46424100u, code & 0x07070707u);
+    uint32_t result;
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(result) : "s"(0x38383838u), "v"(code), "v"(base));
+    return result;
+}
+
+__device__ __forceinline__ Fragment expand_interleaved_weight(CompactFragment packed) {
+    Fragment result;
+    uint32_t low, last;
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(low) : "s"(0x0c0c0c0cu), "v"(packed[1] >> 4), "v"(packed[0] >> 6));
+    asm("v_bfi_b32 %0, %1, %2, %3"
+        : "=v"(last) : "s"(0x30303030u), "v"(packed[2] >> 2), "v"(low));
+    result.words = I32x4{
+        static_cast<int32_t>(expand_byte_selector(packed[0])),
+        static_cast<int32_t>(expand_byte_selector(packed[1])),
+        static_cast<int32_t>(expand_byte_selector(packed[2])),
+        static_cast<int32_t>(expand_byte_selector(last))};
+    return result;
+}
+
 __device__ __forceinline__ uint32_t expand_weight_word(uint32_t codes, uint32_t extra) {
     // The byte selector includes the sign. Bits 3, 4 and 5 travel verbatim.
     const uint32_t base = __builtin_amdgcn_perm(
@@ -69,7 +98,9 @@ __device__ __forceinline__ uint32_t expand_weight_word(uint32_t codes, uint32_t 
     return result;
 }
 
+template <bool Interleaved>
 __device__ __forceinline__ Fragment expand_weight(CompactFragment packed) {
+    if constexpr (Interleaved) return expand_interleaved_weight(packed);
     Fragment result;
     result.words = I32x4{
         static_cast<int32_t>(expand_weight_word(packed[0], packed[2] << 4)),
@@ -115,10 +146,22 @@ __device__ __forceinline__ void stage_activation(
         (__attribute__((address_space(3))) int*)lds, 16, offset, 0, 0, 0);
 }
 
-// Two dwordx4 loads build one 128-byte B packet (32 N columns x 64 K columns).
-template <int N>
+// One dwordx4 instruction per 1 KiB plane, with one packet per wave.
+template <int N, bool Interleaved>
 __device__ __forceinline__ void load_weights(
-    WeightPacket& packet, const U32x4& weights, int stage, int n32, int lane) {
+    WeightPacket& packet, const U32x4& weights, int stage, int n32, int lane, int expert, int experts) {
+    if constexpr (Interleaved) {
+        using Layout = InterleavedLayout<N, false>;
+        const int first = __builtin_amdgcn_readfirstlane(Layout::first(experts, expert, stage, n32) * 16);
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const int stripe = first + Layout::offset(f) * 16;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                         : "=v"(packet.fragments[f].words)
+                         : "v"(Layout::lane_offset(lane) * 16), "s"(weights), "s"(stripe) : "memory");
+        }
+        return;
+    }
     constexpr int n32_bytes = 2 * 4 * 16 * 16;
     const int first = __builtin_amdgcn_readfirstlane((stage * 2 * (N / 32) + n32) * n32_bytes);
     const int lane_offset = lane * 16;
@@ -134,9 +177,24 @@ __device__ __forceinline__ void load_weights(
     }
 }
 
-template <int N>
+template <int N, bool Interleaved>
 __device__ __forceinline__ void load_weights(
-    CompactWeightPacket& packet, const U32x4& weights, int stage, int n32, int lane) {
+    CompactWeightPacket& packet, const U32x4& weights, int stage, int n32, int lane, int expert, int experts) {
+    if constexpr (Interleaved) {
+        using Layout = InterleavedLayout<N, true>;
+        const int first = __builtin_amdgcn_readfirstlane(Layout::first(experts, expert, stage, n32) * 16);
+        U32x4 words[3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int stripe = first + Layout::offset(i) * 16;
+            asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                         : "=v"(words[i]) : "v"(Layout::lane_offset(lane) * 16), "s"(weights), "s"(stripe) : "memory");
+        }
+        #pragma unroll
+        for (int f = 0; f < 4; ++f)
+            packet.fragments[f] = CompactFragment{words[0][f], words[1][f], words[2][f]};
+        return;
+    }
     constexpr int stripe_bytes = 2 * kWarpSize * 12;
     const int first = __builtin_amdgcn_readfirstlane(
         (stage * 2 * (N / 32) + n32) * stripe_bytes);
@@ -163,6 +221,7 @@ __device__ __forceinline__ void read_activations(
                  : "v"(first_address), "v"(second_address), "n"(Offset) : "memory");
 }
 
+template <bool Interleaved>
 __device__ __forceinline__ void accumulate(
     F32x4 (&acc)[2], const Fragment& a, const WeightPacket& b, int half) {
     #pragma unroll
@@ -175,11 +234,12 @@ __device__ __forceinline__ void accumulate(
     }
 }
 
+template <bool Interleaved>
 __device__ __forceinline__ void accumulate(
     F32x4 (&acc)[2], const Fragment& a, const CompactWeightPacket& b, int half) {
     #pragma unroll
     for (int pair = 0; pair < 2; ++pair) {
-        const auto weight = expand_weight(b.fragments[half * 2 + pair]);
+        const auto weight = expand_weight<Interleaved>(b.fragments[half * 2 + pair]);
         acc[pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
             a.halves[0], weight.halves[0], acc[pair], 0, 0);
         acc[pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
@@ -187,13 +247,13 @@ __device__ __forceinline__ void accumulate(
     }
 }
 
-template <int RowHalves>
+template <bool Interleaved, int RowHalves>
 __device__ __forceinline__ void accumulate_compact_rows(
     F32x4 (&acc)[RowHalves][2], const Fragment (&a)[RowHalves],
     const CompactWeightPacket& b, int half) {
     #pragma unroll
     for (int pair = 0; pair < 2; ++pair) {
-        const auto weight = expand_weight(b.fragments[half * 2 + pair]);
+        const auto weight = expand_weight<Interleaved>(b.fragments[half * 2 + pair]);
         #pragma unroll
         for (int row = 0; row < RowHalves; ++row)
             acc[row][pair] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
@@ -205,6 +265,7 @@ __device__ __forceinline__ void accumulate_compact_rows(
     }
 }
 
+template <bool Interleaved>
 __device__ __forceinline__ void accumulate(
     I32x4 (&acc)[2], const Fragment& a, const WeightPacket& b, int half) {
     // Pair32 uses the non-interleaved MMA layout, as in the standalone INT8 GEMM.
@@ -268,11 +329,12 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 //   ScaleStride   : stride (in floats) between consecutive rows of a_scale
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
-          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false>
+          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false,
+          bool Interleaved = false, bool PrivateA = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
-    hip_bfloat16* const* peer_rows, float clamp, bool fast_math) {
+    hip_bfloat16* const* peer_rows, float clamp, bool fast_math, int expert = 0, int experts = 1) {
     static_assert(Columns == 128 || Columns == 256 || Columns == 512 || Columns == 1024);
     static_assert(Waves == 4 || Waves == 8 || Waves == 16);
     static_assert(Rows == 16 || Rows == 32 || Rows == 48);
@@ -297,16 +359,33 @@ __device__ __forceinline__ void tile(
     const bool math_wave = local_wave < Columns / 32;
     const int row = lane & 15;
     const int panel = lane >> 4;
-    const int raw_warp_col = local_wave * 32;
+    // Match the two gate/up pairs in each consecutive four-panel group.
+    constexpr bool paired = Interleaved && Rows == 16 && GateUp && Waves == 8;
+    const int raw_warp_col = 32 * (paired
+        ? ((local_wave & 1) | ((local_wave & 2) << 1) | ((local_wave & 4) >> 1))
+        : local_wave);
     auto weight_column = [&](int band) {
         const int col = band * band_columns + raw_warp_col;
         return GateUp ? column_base / 2 + col % (Columns / 2) +
             (col / (Columns / 2)) * (N / 2) : column_base + col;
     };
 
-    auto* shared = reinterpret_cast<int8_t*>(scratch) + partition * 2 * activation_bytes;
+    // For one-band raw tiles both scales can be fetched while the K loop
+    // streams the weight panels. Never read A scales for padding rows.
+    constexpr bool prefetch_scales = Interleaved && !Compact && Rows == 16 && bands == 1;
+    float activation_scale = 0;
+    F32x4 channel_scale[2];
+    if constexpr (prefetch_scales) {
+        if (row < valid_rows) activation_scale = a_scale[row * ScaleStride];
+        const float* col = b_scale + weight_column(0) + panel * 8;
+        // Scale tensors may be contiguous slices with only float alignment.
+        __builtin_memcpy(channel_scale, col, sizeof(channel_scale));
+    }
+
+    constexpr bool single_prefetch = Interleaved;
+    auto* shared = reinterpret_cast<int8_t*>(scratch) + (PrivateA ? wave : partition) * 2 * activation_bytes;
     const auto lhs = resource(matrix_a, valid_rows * K);
-    const auto rhs = resource(matrix_b, N * K / 4 * (Compact ? 3 : 4));
+    const auto rhs = resource(matrix_b, N * K / 4 * (Compact ? 3 : 4) * (Interleaved ? experts : 1));
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
     const uint32_t a_first = lds + row * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second = lds + row * kStepK + ((panel + 4) ^ (row & 7)) * 16;
@@ -317,7 +396,57 @@ __device__ __forceinline__ void tile(
     using Accumulator = std::conditional_t<IsInt8, I32x4, F32x4>;
     Accumulator acc[bands][row_halves][2]{};
     std::conditional_t<Compact, CompactWeightPacket, WeightPacket> weights[2][bands];
-    if constexpr (WaveLocalA) {
+    if constexpr (Interleaved && Rows == 16 && !PrivateA) {
+        // Keep the next packet in flight across the CTA barrier. A third
+        // slot lets the loader issue k+2 before using the current fragments.
+        static_assert((Waves == 4 || Waves == 8) && !SplitK);
+        constexpr int pending = Compact ? (GateUp ? 0 : 2) : 4;
+        std::conditional_t<Compact, CompactWeightPacket, WeightPacket> queue[3][bands];
+        auto issue = [&](auto tag, int s) {
+            constexpr int id = decltype(tag)::value;
+            if (local_wave * 8 < __builtin_amdgcn_readfirstlane(valid_rows)) {
+                const int group = lane >> 3;
+                const int pos = ((lane & 7) ^ group) * 16;
+                const int offset = (local_wave * 8 + group) * K + s * kStepK + pos;
+                __builtin_amdgcn_raw_buffer_load_lds(lhs,
+                    (__attribute__((address_space(3))) int*)(lds + id * activation_bytes + local_wave * 1024),
+                    16, offset, 0, 0, 0);
+            }
+            #pragma unroll
+            for (int band = 0; band < bands; ++band)
+                load_weights<N, true>(queue[id][band], rhs, s, weight_column(band) / 32, lane, expert, experts);
+        };
+        using Zero = std::integral_constant<int, 0>;
+        using One = std::integral_constant<int, 1>;
+        using Two = std::integral_constant<int, 2>;
+        issue(Zero{}, 0);
+        issue(One{}, 1);
+        auto consume = [&](auto tag, int s) {
+            constexpr int id = decltype(tag)::value;
+            __builtin_amdgcn_sched_barrier(0);
+            if (s + 1 < stages)
+                asm volatile("s_waitcnt vmcnt(%c0)" :: "n"(pending) : "memory");
+            else
+                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            tile_barrier();
+            if (s + 2 < stages)
+                issue(std::integral_constant<int, (id + 2) % 3>{}, s + 2);
+            Fragment first, second;
+            read_activations<id * activation_bytes>(a_first, a_second, first, second);
+            #pragma unroll
+            for (int band = 0; band < bands; ++band) {
+                accumulate<true>(acc[band][0], first, queue[id][band], 0);
+                accumulate<true>(acc[band][0], second, queue[id][band], 1);
+            }
+        };
+        #pragma unroll 1
+        for (int s = 0; s < stages; s += 3) {
+            consume(Zero{}, s);
+            if (s + 1 < stages) consume(One{}, s + 1);
+            if (s + 2 < stages) consume(Two{}, s + 2);
+        }
+        tile_barrier();
+    } else if constexpr (WaveLocalA) {
         if (math_wave) {
             Fragment a[2][2];
             auto load_operands = [&](auto slot_tag, int stage) {
@@ -332,7 +461,7 @@ __device__ __forceinline__ void tile(
                 }
                 #pragma unroll
                 for (int band = 0; band < bands; ++band)
-                    load_weights<N>(weights[slot][band], rhs, stage, weight_column(band) / 32, lane);
+                    load_weights<N, Interleaved>(weights[slot][band], rhs, stage, weight_column(band) / 32, lane, expert, experts);
             };
             load_operands(std::integral_constant<int, 0>{}, 0);
             wait_global();
@@ -343,8 +472,8 @@ __device__ __forceinline__ void tile(
                 __builtin_amdgcn_sched_barrier(0);
                 #pragma unroll
                 for (int band = 0; band < bands; ++band) {
-                    accumulate(acc[band][0], a[slot][0], weights[slot][band], 0);
-                    accumulate(acc[band][0], a[slot][1], weights[slot][band], 1);
+                    accumulate<Interleaved>(acc[band][0], a[slot][0], weights[slot][band], 0);
+                    accumulate<Interleaved>(acc[band][0], a[slot][1], weights[slot][band], 1);
                 }
                 wait_global();
             };
@@ -355,21 +484,38 @@ __device__ __forceinline__ void tile(
             }
         }
     } else {
-        stage_activation<K, Rows>(shared, lhs, first_stage, local_wave, lane, valid_rows);
-        if (math_wave) {
-            #pragma unroll
-            for (int band = 0; band < bands; ++band) {
-                load_weights<N>(weights[0][band], rhs, first_stage, weight_column(band) / 32, lane);
-                load_weights<N>(weights[1][band], rhs, first_stage + 1, weight_column(band) / 32, lane);
+        auto stage_a = [&](int stage) {
+            if constexpr (PrivateA) {
+                static_assert(Rows == 16 && Waves == 4);
+                stage_activation<K, Rows>(shared, lhs, stage, 0, lane, valid_rows);
+                stage_activation<K, Rows>(shared, lhs, stage, 1, lane, valid_rows);
+            } else {
+                stage_activation<K, Rows>(shared, lhs, stage, local_wave, lane, valid_rows);
             }
+        };
+        auto stage_b = [&](auto slot_tag, int stage) {
+            constexpr int slot = decltype(slot_tag)::value;
+            #pragma unroll
+            for (int band = 0; band < bands; ++band)
+                load_weights<N, Interleaved>(weights[slot][band], rhs, stage,
+                                             weight_column(band) / 32, lane, expert, experts);
+        };
+        stage_a(first_stage);
+        if (math_wave) {
+            stage_b(std::integral_constant<int, 0>{}, first_stage);
+            if constexpr (!single_prefetch)
+                stage_b(std::integral_constant<int, 1>{}, first_stage + 1);
         }
         wait_global();
-        tile_barrier();
+        if constexpr (!PrivateA) tile_barrier();
 
         auto execute_stage = [&](auto slot_tag, int stage) {
             constexpr int slot = decltype(slot_tag)::value;
-            if (stage + 1 < last_stage)
-                stage_activation<K, Rows>(shared, lhs, stage + 1, local_wave, lane, valid_rows);
+            if (stage + 1 < last_stage) {
+                stage_a(stage + 1);
+                if (single_prefetch && math_wave)
+                    stage_b(std::integral_constant<int, 1 - slot>{}, stage + 1);
+            }
             if (math_wave) {
                 Fragment first[row_halves], second[row_halves];
                 read_activations<slot * activation_bytes>(a_first, a_second, first[0], second[0]);
@@ -380,28 +526,25 @@ __device__ __forceinline__ void tile(
                 if constexpr (Compact && row_halves > 1) {
                     #pragma unroll
                     for (int band = 0; band < bands; ++band) {
-                        accumulate_compact_rows(acc[band], first, weights[slot][band], 0);
-                        accumulate_compact_rows(acc[band], second, weights[slot][band], 1);
+                        accumulate_compact_rows<Interleaved>(acc[band], first, weights[slot][band], 0);
+                        accumulate_compact_rows<Interleaved>(acc[band], second, weights[slot][band], 1);
                     }
                 } else {
                     #pragma unroll
                     for (int rh = 0; rh < row_halves; ++rh) {
                         #pragma unroll
                         for (int band = 0; band < bands; ++band)
-                            accumulate(acc[band][rh], first[rh], weights[slot][band], 0);
+                            accumulate<Interleaved>(acc[band][rh], first[rh], weights[slot][band], 0);
                         #pragma unroll
                         for (int band = 0; band < bands; ++band)
-                            accumulate(acc[band][rh], second[rh], weights[slot][band], 1);
+                            accumulate<Interleaved>(acc[band][rh], second[rh], weights[slot][band], 1);
                     }
                 }
             }
             wait_global();
-            if (math_wave && stage + 2 < last_stage) {
-                #pragma unroll
-                for (int band = 0; band < bands; ++band)
-                    load_weights<N>(weights[slot][band], rhs, stage + 2, weight_column(band) / 32, lane);
-            }
-            tile_barrier();
+            if (!single_prefetch && math_wave && stage + 2 < last_stage)
+                stage_b(slot_tag, stage + 2);
+            if constexpr (!PrivateA) tile_barrier();
         };
         #pragma unroll 1
         for (int stage = first_stage; stage < last_stage; stage += 2) {
@@ -410,6 +553,7 @@ __device__ __forceinline__ void tile(
         }
     }
 
+    if constexpr (PrivateA) tile_barrier();
     const bool valid = math_wave && row < valid_rows;
     if constexpr (SplitK) {
         // Both partitions are done with activation LDS at the last tile
@@ -435,6 +579,18 @@ __device__ __forceinline__ void tile(
     }
     auto epilogue = [&](int band, int rh) {
         Bf16x8 result{};
+        if constexpr (prefetch_scales) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                // Match the original (acc * activation scale) * weight scale
+                // rounding order, including when built with fast-math.
+                float scaled;
+                asm("v_mul_f32 %0, %1, %2" : "=v"(scaled)
+                    : "v"(activation_scale), "v"(acc[band][rh][c % 2][c / 2]));
+                result[c] = bf16_bits(scaled * channel_scale[c / 4][c % 4]);
+            }
+            return result;
+        }
         const float scale = a_scale[(row + rh * 16) * ScaleStride];
         const float* ws = b_scale + weight_column(band) + panel * 8;
         #pragma unroll

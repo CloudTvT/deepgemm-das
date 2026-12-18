@@ -46,6 +46,49 @@ __device__ __forceinline__ uint32_t phase_inclusive_sum(uint32_t value) {
     return value;
 }
 
+// All ranks of a decode launch share a capacity and an IPC layout. For
+// direct dispatch one sender owns each start slot. The payload is the actual
+// length plus one, including for empty ranks. Reading and clearing the slot
+// precedes the rank barrier at completion (slot 3), so the next launch cannot
+// reuse it early. Token counts, BM and weight format may vary across ranks.
+__device__ __forceinline__ void phase_publish_count(
+    int** signals, uint32_t rank, uint32_t ranks, int count) {
+    if (threadIdx.x < ranks)
+        __hip_atomic_store(signals[threadIdx.x] + ranks + rank, count + 1,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ uint32_t phase_wait_count(int* slot) {
+    int value;
+    while (!(value = __hip_atomic_load(slot, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)))
+        __builtin_amdgcn_s_sleep(1);
+    return static_cast<uint32_t>(value - 1);
+}
+
+__device__ __forceinline__ void phase_exchange_counts(
+    uint8_t* sym_buffer, int** signals, uint32_t rank, uint32_t ranks,
+    bool send_counts, int count, uint32_t* counts, int64_t* deltas) {
+    auto** peers = get_peer_buffer_ptrs(sym_buffer);
+    if (send_counts) {
+        phase_publish_count(signals, rank, ranks, count);
+        if (threadIdx.x < ranks) {
+            auto* slot = signals[rank] + ranks + threadIdx.x;
+            counts[threadIdx.x] = phase_wait_count(slot);
+            __hip_atomic_store(slot, 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    } else {
+        if (threadIdx.x == 0)
+            *get_runtime_num_tokens_ptr(sym_buffer, ranks) = count;
+        __syncthreads();
+        rank_barrier(signals, rank, ranks, 1);
+        if (threadIdx.x < ranks)
+            counts[threadIdx.x] = *get_runtime_num_tokens_ptr(peers[threadIdx.x], ranks);
+    }
+    if (threadIdx.x < ranks)
+        deltas[threadIdx.x] = reinterpret_cast<intptr_t>(peers[threadIdx.x]) -
+                             reinterpret_cast<intptr_t>(peers[rank]);
+}
+
 struct PhaseSourceToken {
     uint32_t rank;
     uint32_t token;
@@ -391,17 +434,10 @@ void mega_moe_fp8_kernel_decode_phased(
     if (block == 0) {
         if (threadIdx.x < experts_per_rank)
             *workspace.get_expert_recv_count_sum_ptr(threadIdx.x) = 0;
-        if (threadIdx.x == 0)
-            *get_runtime_num_tokens_ptr(sym_buffer, ranks) = num_tokens;
-        __syncthreads();
-        rank_barrier(signal_buffers, rank_idx, ranks, 1);
-        if (threadIdx.x < ranks) {
-            auto** peers = get_peer_buffer_ptrs(sym_buffer);
-            auto* peer = peers[threadIdx.x];
-            source_count_cache[threadIdx.x] = *get_runtime_num_tokens_ptr(peer, ranks);
-            peer_delta_cache[threadIdx.x] = reinterpret_cast<intptr_t>(peer) -
-                                           reinterpret_cast<intptr_t>(peers[rank_idx]);
-        }
+        const bool send_counts = !kIsInt8 && decode_pair32::direct_topology(topk, experts_per_rank, ranks) &&
+                                 decode_pair32::direct_capacity(num_max_tokens_per_rank);
+        phase_exchange_counts(sym_buffer, signal_buffers, rank_idx, ranks,
+                              send_counts, num_tokens, source_count_cache, peer_delta_cache);
     }
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
     if (threadIdx.x < ranks) {
@@ -711,10 +747,12 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kBlockM,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
-          bool kIsInt8 = false, bool Compact = false>
+          bool kIsInt8 = false, bool Compact = false, bool Interleaved = false,
+          uint32_t StaticCapacity = 0, bool PrivateA = false,
+          uint32_t WorkspaceCUs = 0, bool WideGrid = false>
 __global__ __attribute__((aligned(4096)))
-__launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
-                              kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u)
+__launch_bounds__((kBlockM == 48 || WideGrid ? 8u : 4u) * kWarpSize,
+                  kBlockM == 48 ? kDecodeBM48CTAsPerCU : (WideGrid ? 1u : 3u))
 void mega_moe_fp8_kernel_decode_tail32(
     hip_bfloat16* y, const char* l1_weights, const char* l2_weights,
     const float* l1_scales, const float* l2_scales,
@@ -723,6 +761,10 @@ void mega_moe_fp8_kernel_decode_tail32(
     int num_tokens, int num_max_tokens_per_rank,
     float activation_clamp, bool fast_math, uint64_t* profile) {
 #if defined(__gfx938__)
+    constexpr bool Direct = StaticCapacity != 0;
+    static_assert(!Direct || (Interleaved && kBlockM == 16 && kNumRanks == 8 && kPackScatterRows));
+    static_assert(!WideGrid || (Direct && !Compact));
+    if constexpr (Direct) num_max_tokens_per_rank = StaticCapacity;
     constexpr uint32_t hidden = kHidden;
     constexpr uint32_t intermediate = kIntermediateHidden;
     // Topology: 0 = runtime fallback, mirroring the unified kernel.  The
@@ -734,20 +776,15 @@ void mega_moe_fp8_kernel_decode_tail32(
         ? kNumRanks : static_cast<uint32_t>(num_ranks);
     constexpr uint32_t topk = kNumTopk;
     constexpr uint32_t rows = kBlockM;
-    // BM48's A-stage LDS layout needs 48/8=6 waves of 8-row groups minimum,
-    // and the G1/G2 tile width (128/256) must divide evenly by
-    // waves_per_partition*32 (decode_tile.cuh's `band_columns`) or columns get
-    // silently dropped -- 8 waves is the only value satisfying both (6 would
-    // make band_columns=192, which truncates g2's 256-wide tile to 1 band of
-    // 192 cols, losing the last 64).
-    constexpr uint32_t Waves = (rows == 48) ? 8u : 4u;
+    // BM48 needs six waves for K128 staging, rounded to eight for 256 columns.
+    constexpr uint32_t Waves = (rows == 48 || WideGrid) ? 8u : 4u;
     static_assert(rows == 16 || rows == 32 || rows == 48);
     // Per-lane expert fold (mirrors scheduler.cuh's MegaMoEScheduler): slot s
     // of lane L represents expert s*64+L.  Specialized instances fold to the
     // exact count (1 for every <=64-expert topology shipped today); the
     // generic <0,0> fallback caps at kMaxExpertsPerLane, i.e. up to
     // kMaxExpertsPerRank experts/rank.
-    constexpr uint32_t kExpertsPerLane =
+    constexpr uint32_t kExpertsPerLane = Interleaved ? 1u :
         (kNumExpertsPerRank != 0)
             ? (kNumExpertsPerRank + kWarpSize - 1) / kWarpSize
             : static_cast<uint32_t>(kMaxExpertsPerLane);
@@ -768,15 +805,21 @@ void mega_moe_fp8_kernel_decode_tail32(
     constexpr uint32_t kQuantLanes =
         (intermediate % (kWarpSize * 8u) == 0) ? kWarpSize : 32u;
     static_assert(intermediate % (kQuantLanes * 8u) == 0);
-    static_assert(kBlocks % CTAsPerCU == 0 && kBlocks <= 65535);
-    constexpr uint32_t g1_columns = kSchedule == DecodeG1Schedule::Narrow ? 128 : 256;
-    constexpr uint32_t g2_columns = 256;
-    constexpr bool overlap = rows == 16 && !kIsInt8 && kSchedule == DecodeG1Schedule::Narrow;
-    constexpr uint32_t early_g2_blocks = overlap ? 0u : 0;
+    // The grid can use fewer CTAs than the workspace was sized for.
+    constexpr uint32_t workspace_cus = WorkspaceCUs ? WorkspaceCUs : kBlocks / CTAsPerCU;
+    static_assert(kBlocks <= 65535 && kBlocks <= workspace_cus * CTAsPerCU);
+    static_assert(!PrivateA || (Interleaved && Compact && rows == 16));
+    constexpr uint32_t g1_columns = (Interleaved && ((Compact && !PrivateA) || rows == 48 || WideGrid)) ? 256 :
+        (kSchedule == DecodeG1Schedule::Narrow ? 128 : 256);
+    constexpr uint32_t g2_columns = (Interleaved && rows < 48 && !WideGrid) ? 128 : 256;
+    constexpr bool overlap = (Interleaved || rows == 16) && !kIsInt8 && kSchedule == DecodeG1Schedule::Narrow;
     constexpr uint32_t g1_tiles_per_group = 2 * intermediate / g1_columns;
     constexpr uint32_t g2_tiles_per_group = hidden / g2_columns;
     __shared__ uint64_t ready_group;
     __shared__ uint32_t overlap_ticket;
+    __shared__ uint32_t next_g1;
+    constexpr bool queue_g1 = Interleaved || (overlap && kNumTopk == 6 &&
+        kNumExpertsPerRank == 52 && kNumRanks == 8);
     // The combine loop handles 8 BF16 values per lane per int4 chunk.  Step5
     // hidden=4096 gave 8 chunks; V4.1 hidden=5120 needs 10.
     constexpr uint32_t combine_chunks = hidden / (8 * kWarpSize);
@@ -794,16 +837,20 @@ void mega_moe_fp8_kernel_decode_tail32(
     // (function-local extern: resolves to this kernel's dynamic smem base).
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
     auto* scratch = reinterpret_cast<hip_bfloat16*>(smem_buffer);
-    auto& workspace = *reinterpret_cast<Workspace*>(workspace_storage);
-    auto& slices = *reinterpret_cast<BufferSlices*>(slices_storage);
-    if (threadIdx.x == 0) {
+    // Fixed-capacity pointer arithmetic folds to constants. Keep it in
+    // registers in that specialization and share the runtime layout otherwise.
+    alignas(16) uint8_t fixed_workspace[sizeof(Workspace)];
+    alignas(16) uint8_t fixed_slices[sizeof(BufferSlices)];
+    auto& workspace = *reinterpret_cast<Workspace*>(Direct ? fixed_workspace : workspace_storage);
+    auto& slices = *reinterpret_cast<BufferSlices*>(Direct ? fixed_slices : slices_storage);
+    if (Direct || threadIdx.x == 0) {
         new (&workspace) Workspace(ipc_workspace, local_buffer, ranks, ranks * experts_per_rank,
-                                   num_max_tokens_per_rank, topk, kBlocks / CTAsPerCU, false);
+                                   num_max_tokens_per_rank, topk, workspace_cus, false);
         slices = slice_sym_buffers(ipc_workspace, local_buffer, ranks, ranks * experts_per_rank,
                                    num_max_tokens_per_rank, topk, hidden, intermediate,
-                                   kBlocks / CTAsPerCU, false, true);
+                                   workspace_cus, false, true);
     }
-    __syncthreads();
+    if constexpr (!Direct) __syncthreads();
     auto map_peer = [&](void* pointer, uint32_t rank) {
         return static_cast<uint8_t*>(pointer) + peer_delta[rank];
     };
@@ -818,56 +865,15 @@ void mega_moe_fp8_kernel_decode_tail32(
     auto* routes = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(peer_delta_cache) +
                                               align_u64(static_cast<uint64_t>(ranks) * sizeof(int64_t), 16));
     phase_profile_stamp(profile, 0);
-    if (block == 0) {
-        if (threadIdx.x < experts_per_rank)
-            *workspace.get_expert_recv_count_sum_ptr(threadIdx.x) = 0;
-        if (threadIdx.x == 0)
-            *get_runtime_num_tokens_ptr(sym_buffer, ranks) = num_tokens;
-        __syncthreads();
-        rank_barrier(signal_buffers, rank_idx, ranks, 1);
+    if constexpr (Direct) {
+        if (block == 0)
+            phase_publish_count(signal_buffers, rank_idx, ranks, num_tokens);
         if (threadIdx.x < ranks) {
-            auto** peers = get_peer_buffer_ptrs(sym_buffer);
-            auto* peer = peers[threadIdx.x];
-            source_count_cache[threadIdx.x] = *get_runtime_num_tokens_ptr(peer, ranks);
-            peer_delta_cache[threadIdx.x] = reinterpret_cast<intptr_t>(peer) -
-                                           reinterpret_cast<intptr_t>(peers[rank_idx]);
+            const auto* peer = get_peer_buffer_ptrs(sym_buffer)[threadIdx.x];
+            peer_delta[threadIdx.x] = reinterpret_cast<intptr_t>(peer) -
+                                       reinterpret_cast<intptr_t>(sym_buffer);
         }
     }
-    phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
-    if (threadIdx.x < ranks) {
-        source_counts[threadIdx.x] = source_count_cache[threadIdx.x];
-        peer_delta[threadIdx.x] = peer_delta_cache[threadIdx.x];
-    }
-    __syncthreads();
-    const uint32_t source_count = lane < ranks ? source_counts[lane] : 0;
-    const uint32_t source_inclusive = phase_inclusive_sum(source_count);
-    const uint32_t source_start = source_inclusive - source_count;
-    const uint32_t total_source_tokens = __shfl(source_inclusive, kWarpSize - 1, kWarpSize);
-
-    // Reserve compact expert rows. The route table only holds each source
-    // token's local expert and ordinal, so no per-source expert histograms,
-    // arrival counters or ready queues are produced.
-    for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
-        const auto source = phase_source_token(index, source_start, source_count, ranks);
-        const uint64_t route_base =
-            (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
-        if (lane < topk) {
-            auto* source_ids = reinterpret_cast<const int64_t*>(map_peer(
-                slices.input_topk_idx_buffer.get_data_buffer(source.token), source.rank));
-            const int64_t expert = source_ids[lane] - static_cast<int64_t>(rank_idx) * experts_per_rank;
-            uint64_t descriptor = UINT64_MAX;
-            if (expert >= 0 && expert < experts_per_rank) {
-                auto* count = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_sum_ptr(expert));
-                const uint32_t ordinal = __hip_atomic_fetch_add(count, 1u,
-                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                descriptor = (static_cast<uint64_t>(expert) << 32) | ordinal;
-            }
-            routes[route_base + lane] = descriptor;
-        }
-    }
-    phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
-    phase_profile_stamp(profile, 1);
-
     if constexpr (overlap) {
         // These rank-local arrival words do not carry dispatch or Ring state.
         for (uint32_t i = block * blockDim.x + threadIdx.x; i < workspace.num_l1_pool_blocks;
@@ -879,52 +885,108 @@ void mega_moe_fp8_kernel_decode_tail32(
              i += kBlocks * blockDim.x)
             *workspace.get_l2_arrival_mask_ptr(i) = 0;
         if (block == 0 && threadIdx.x == 0) {
+            if constexpr (queue_g1) *workspace.get_dispatch_chunk_cursor_ptr() = kBlocks;
             *workspace.get_l1_tile_cursor_ptr() = 0;
             *workspace.get_l2_tile_cursor_ptr() = 0;
         }
     }
-    // Read a token once for this destination rank, then fan it out to all
-    // matching local experts. Source metadata follows the compact row.
-    {
-        const auto fan_out_fold = decode_expert_row_fold<kExpertsPerLane>(
-            experts_per_rank, rows, lane,
-            [&](uint32_t e) {
-                return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
-            });
-        using Vector = int32_t __attribute__((vector_size(16)));
-        for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
-            const auto source = phase_source_token(index, source_start, source_count, ranks);
-            const uint64_t route_base =
-                (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
-            const uint64_t destination_route = lane < topk ? routes[route_base + lane] : UINT64_MAX;
-            const bool has_local_expert = __ballot(lane < topk && destination_route != UINT64_MAX) != 0;
-            if (!has_local_expert) continue;
-            const auto* input = reinterpret_cast<const Vector*>(map_peer(
-                slices.input_token_buffer.get_data_buffer(source.token), source.rank));
-            const auto* input_scale = reinterpret_cast<const float*>(map_peer(
+    if constexpr (Direct) {
+        // Local allocation and rank completion both zero the ordinal counters.
+        // All other initialization is consumed after the routing grid barrier.
+        __syncthreads();
+    } else {
+        if (block == 0) {
+            if (threadIdx.x < experts_per_rank)
+                *workspace.get_expert_recv_count_sum_ptr(threadIdx.x) = 0;
+            const bool send_counts = !kIsInt8 && decode_pair32::direct_topology(topk, experts_per_rank, ranks) &&
+                                     decode_pair32::direct_capacity(num_max_tokens_per_rank);
+            phase_exchange_counts(sym_buffer, signal_buffers, rank_idx, ranks,
+                                  send_counts, num_tokens, source_count_cache, peer_delta_cache);
+        }
+        phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
+    }
+    uint32_t source_count = 0, source_start = 0;
+    // Fixed layout does not imply fixed lengths. A wave owns one peer
+    // and one residue class of token indices. Stride within that peer until
+    // its actual count, even if it has many more tokens than this rank.
+    static_assert(!Direct || (kBlocks * Waves) % 8 == 0);
+    constexpr uint32_t tokens_per_pass = kBlocks * Waves / 8;
+    uint32_t total_source_tokens = StaticCapacity == 32 ? 32 * ranks : kBlocks * Waves;
+    if constexpr (!Direct) {
+        if (threadIdx.x < ranks) {
+            source_counts[threadIdx.x] = source_count_cache[threadIdx.x];
+            peer_delta[threadIdx.x] = peer_delta_cache[threadIdx.x];
+        }
+        __syncthreads();
+        source_count = lane < ranks ? source_counts[lane] : 0;
+        const uint32_t source_inclusive = phase_inclusive_sum(source_count);
+        source_start = source_inclusive - source_count;
+        total_source_tokens = __shfl(source_inclusive, kWarpSize - 1, kWarpSize);
+    }
+    // Each source also publishes its actual length. A rank with a short
+    // batch (including zero tokens) contributes no work past that length.
+    auto lookup_source = [&](uint32_t index) -> PhaseSourceToken {
+        if constexpr (Direct) {
+            const uint32_t peer = (rank_idx + index % ranks) % ranks;
+            return {peer, index / ranks};
+        }
+        return phase_source_token(index, source_start, source_count, ranks);
+    };
+    const uint32_t initial_index = Direct ? block * Waves + wave : block + wave * kBlocks;
+
+    // The pool includes kMaxCandidateBlockM - 1 padding rows per
+    // expert. Reserve whole blocks for each expert from that allowance.
+    // With fixed placement we can fetch the token in the routing pass.
+    constexpr uint32_t fixed_rows = rows == 16 ? 32 : 96;
+    static_assert(!Interleaved || (fixed_rows < kMaxCandidateBlockM && fixed_rows % rows == 0 &&
+                                   kExpertsPerLane == 1 && overlap));
+    // Decode owns the local metadata area. Its base follows whole 384-row
+    // pool blocks. Cache one aligned destination per row for the fixed grid.
+    static_assert(sizeof(TokenSrcMetadata) >= sizeof(uintptr_t));
+    static_assert((kLCMCandidateBlockM / kMinCandidateBlockM) % 2 == 0);
+    auto* scatter_rows = reinterpret_cast<uintptr_t*>(workspace.get_token_src_metadata_ptr());
+    using Vector = int32_t __attribute__((vector_size(16)));
+    struct InputRow {
+        Vector values[hidden / (16 * kWarpSize)];
+        float scale;
+    };
+    auto load_row = [&](PhaseSourceToken source, InputRow& input, uint32_t begin, uint32_t end) {
+        const auto* data = reinterpret_cast<const Vector*>(map_peer(
+            slices.input_token_buffer.get_data_buffer(source.token), source.rank));
+        if (begin == 0 && lane == 0) {
+            const auto* scale = reinterpret_cast<const float*>(map_peer(
                 slices.input_sf_buffer.get_data_buffer(source.token), source.rank));
-            Vector values[hidden / (16 * kWarpSize)];
-            float scale = 0.0f;
-            if (lane == 0) scale = __builtin_nontemporal_load(input_scale);
+            input.scale = __builtin_nontemporal_load(scale);
+        }
+        #pragma unroll
+        for (uint32_t i = begin; i < end; ++i)
+            input.values[i] = __builtin_nontemporal_load(data + lane + i * kWarpSize);
+    };
+    auto fan_out = [&](PhaseSourceToken source, uint64_t destination_route, auto resolve, InputRow& input, uint32_t first) {
+        uint64_t mask = __ballot(lane < topk && destination_route != UINT64_MAX);
+        if (!mask) return;
+        load_row(source, input, first, hidden / (16 * kWarpSize));
+        while (mask) {
+            const uint32_t k = __builtin_amdgcn_readfirstlane(__builtin_ctzll(mask));
+            mask &= mask - 1;
+            const uint32_t lower = __shfl(static_cast<uint32_t>(destination_route), k, kWarpSize);
+            const uint32_t upper = __shfl(static_cast<uint32_t>(destination_route >> 32), k, kWarpSize);
+            const uint64_t destination = (static_cast<uint64_t>(upper) << 32) | lower;
+            if (destination == UINT64_MAX) continue;
+            const uint32_t expert = destination >> 32;
+            const uint32_t ordinal = static_cast<uint32_t>(destination);
+            const uint32_t output_row = resolve(expert, ordinal);
+            if (output_row == UINT32_MAX) continue;
+            auto* output = reinterpret_cast<Vector*>(slices.l1_token_buffer.get_data_buffer(output_row));
             #pragma unroll
             for (uint32_t i = 0; i < hidden / (16 * kWarpSize); ++i)
-                values[i] = __builtin_nontemporal_load(input + lane + i * kWarpSize);
-            #pragma unroll
-            for (uint32_t k = 0; k < topk; ++k) {
-                const uint32_t lower = __shfl(static_cast<uint32_t>(destination_route), k, kWarpSize);
-                const uint32_t upper = __shfl(static_cast<uint32_t>(destination_route >> 32), k, kWarpSize);
-                const uint64_t destination = (static_cast<uint64_t>(upper) << 32) | lower;
-                if (destination == UINT64_MAX) continue;
-                const uint32_t expert = destination >> 32;
-                const uint32_t ordinal = static_cast<uint32_t>(destination);
-                const uint32_t output_row =
-                    expert_fold_lookup<kExpertsPerLane>(fan_out_fold.pool_start, expert) + ordinal;
-                auto* output = reinterpret_cast<Vector*>(slices.l1_token_buffer.get_data_buffer(output_row));
-                #pragma unroll
-                for (uint32_t i = 0; i < hidden / (16 * kWarpSize); ++i)
-                    __builtin_nontemporal_store(values[i], output + lane + i * kWarpSize);
-                if (lane == 0) {
-                    *slices.l1_sf_buffer.get_data_buffer<float>(output_row) = scale;
+                __builtin_nontemporal_store(input.values[i], output + lane + i * kWarpSize);
+            if (lane == 0) {
+                *slices.l1_sf_buffer.get_data_buffer<float>(output_row) = input.scale;
+                if constexpr (Direct) {
+                    scatter_rows[output_row] = reinterpret_cast<uintptr_t>(map_peer(
+                        slices.combine_token_buffer.get_data_buffer(source.token, k), source.rank));
+                } else {
                     auto* metadata = workspace.get_token_src_metadata_ptr(output_row);
                     metadata->rank_idx = source.rank;
                     metadata->token_idx = source.token;
@@ -932,29 +994,110 @@ void mega_moe_fp8_kernel_decode_tail32(
                 }
             }
         }
+    };
+    for (uint32_t index = initial_index; index < total_source_tokens; index += kBlocks * Waves) {
+        auto source = lookup_source(index);
+        uint32_t limit = source.token + 1;
+        if constexpr (Direct) {
+            uint32_t actual = 0;
+            if (lane == 0) {
+                actual = phase_wait_count(signal_buffers[rank_idx] + ranks + source.rank);
+                if (source.token == 0) source_count_cache[source.rank] = actual;
+            }
+            limit = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(actual));
+        }
+        for (; source.token < limit; source.token += tokens_per_pass) {
+            const uint64_t route_base =
+                (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
+            InputRow input;
+            if constexpr (Direct) load_row(source, input, 0, 1);
+            uint64_t route = UINT64_MAX;
+            if (lane < topk) {
+                auto* source_ids = reinterpret_cast<const int64_t*>(map_peer(
+                    slices.input_topk_idx_buffer.get_data_buffer(source.token), source.rank));
+                const int64_t expert = source_ids[lane] - static_cast<int64_t>(rank_idx) * experts_per_rank;
+                uint64_t descriptor = UINT64_MAX;
+                if (expert >= 0 && expert < experts_per_rank) {
+                    auto* count = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_sum_ptr(expert));
+                    const uint32_t ordinal = __hip_atomic_fetch_add(count, 1u,
+                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    descriptor = (static_cast<uint64_t>(expert) << 32) | ordinal;
+                }
+                routes[route_base + lane] = descriptor;
+                route = descriptor;
+            }
+            if constexpr (Interleaved) {
+                fan_out(source, route, [](uint32_t expert, uint32_t ordinal) {
+                    return ordinal < fixed_rows ? expert * fixed_rows + ordinal : UINT32_MAX;
+                }, input, Direct ? 1u : 0u);
+            }
+            if constexpr (StaticCapacity <= 32) break;
+        }
     }
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
+    phase_profile_stamp(profile, 1);
+    if constexpr (Direct) {
+        if (block == 0 && threadIdx.x < ranks)
+            __hip_atomic_store(signal_buffers[rank_idx] + ranks + threadIdx.x, 0,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    // Counts are immutable until rank completion. All waves therefore
+    // agree about entering this fallback and its grid barrier.
+    bool dense_pool = true;
+    if constexpr (Interleaved) {
+        const uint32_t count = lane < experts_per_rank
+            ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
+        dense_pool = __ballot(count > fixed_rows) != 0;
+    }
+    if (dense_pool) {
+        // Replay the saved routes for arbitrary counts, including experts
+        // larger than fixed_rows. All original ordinals remain valid.
+        const auto fan_out_fold = decode_expert_row_fold<kExpertsPerLane>(
+            experts_per_rank, rows, lane,
+            [&](uint32_t e) {
+                return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
+            });
+        for (uint32_t index = initial_index; index < total_source_tokens; index += kBlocks * Waves) {
+            auto source = lookup_source(index);
+            const uint32_t limit = Direct ? source_count_cache[source.rank] : source.token + 1;
+            for (; source.token < limit; source.token += tokens_per_pass) {
+                const uint64_t route_base =
+                    (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
+                const uint64_t destination_route = lane < topk ? routes[route_base + lane] : UINT64_MAX;
+                InputRow input;
+                fan_out(source, destination_route, [&](uint32_t expert, uint32_t ordinal) {
+                    return expert_fold_lookup<kExpertsPerLane>(fan_out_fold.pool_start, expert) + ordinal;
+                }, input, 0u);
+                if constexpr (StaticCapacity <= 32) break;
+            }
+        }
+        phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
+    }
     phase_profile_stamp(profile, 2);
 
     const uint64_t g1_begin = phase_profile_clock(profile);
     {
-        const auto g1_fold = decode_expert_tile_fold<kExpertsPerLane>(
+        auto g1_fold = decode_expert_tile_fold<kExpertsPerLane>(
             experts_per_rank, rows, 2 * intermediate / g1_columns, lane,
             [&](uint32_t e) {
                 return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
             });
+        if constexpr (Interleaved) {
+            if (!dense_pool) g1_fold.group_start[0] = lane * (fixed_rows / rows);
+        }
         const uint32_t total = g1_fold.total_tiles;
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8, Compact>(
+                                false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
-                    l1_weights + static_cast<uint64_t>(tile.expert) * (2 * intermediate * hidden / 4 * (Compact ? 3 : 4)),
+                    l1_weights + static_cast<uint64_t>(Interleaved ? 0u : tile.expert) * (2 * intermediate * hidden / 4 * (Compact ? 3 : 4)),
                     l1_scales + tile.expert * 2 * intermediate,
                     column, tile.valid_rows, scratch,
                     slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
-                    nullptr, activation_clamp, fast_math);
+                    nullptr, activation_clamp, fast_math, tile.expert, experts_per_rank);
             // Narrow tiles exchange gate/up through LDS. Wide tiles pair
             // gate and up inside each wave's registers.
             if constexpr (overlap) {
@@ -965,6 +1108,10 @@ void mega_moe_fp8_kernel_decode_tail32(
                 if (threadIdx.x == 0) {
                     const uint32_t prior = __hip_atomic_fetch_add(
                         arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    if constexpr (queue_g1) {
+                        next_g1 = __hip_atomic_fetch_add(workspace.get_dispatch_chunk_cursor_ptr(), 1u,
+                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    }
                     overlap_ticket = prior + 1;
                 }
                 __syncthreads();
@@ -995,9 +1142,8 @@ void mega_moe_fp8_kernel_decode_tail32(
         const uint32_t remaining = total % kBlocks;
         const uint32_t wide_tasks = kSchedule == DecodeG1Schedule::WideWithNarrowTail && remaining <= kBlocks / 2
             ? total - remaining : total;
-        // Blocks reserved for early G2 enter the consumer immediately.
-        const uint32_t first_g1 = block < early_g2_blocks ? wide_tasks : block - early_g2_blocks;
-        for (uint32_t index = first_g1; index < wide_tasks; index += kBlocks - early_g2_blocks) {
+        for (uint32_t index = block; index < wide_tasks;
+             index = queue_g1 ? next_g1 : index + kBlocks) {
             const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
                 index, g1_fold, experts_per_rank, g1_columns, rows);
             run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
@@ -1063,7 +1209,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             });
         const uint32_t total = g2_fold.total_tiles;
         const uint32_t remainder = total % kBlocks;
-        const uint32_t split_tiles = overlap && remainder <= kBlocks / 2 ? remainder : 0u;
+        const uint32_t split_tiles = !Interleaved && overlap && remainder <= kBlocks / 2 ? remainder : 0u;
         const uint32_t split_start = total - split_tiles;
         const uint32_t ticket_count = total + split_tiles;
         uint64_t compute_ticks = 0, scatter_ticks = 0;
@@ -1106,33 +1252,41 @@ void mega_moe_fp8_kernel_decode_tail32(
                 constexpr uint32_t columns = decltype(cols_tag)::value;
                 const uint64_t compute_begin = phase_profile_clock(profile);
                 constexpr uint32_t math_waves = columns / 32 < Waves ? columns / 32 : Waves;
-                decode_pair32::tile<hidden, intermediate, columns, false, false, math_waves,
-                                    false, false, false, kSfStride, rows, kIsInt8, Compact>(
-                    reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
-                    slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
-                    l2_weights + static_cast<uint64_t>(gemm_tile.expert) * (hidden * intermediate / 4 * (Compact ? 3 : 4)),
-                    l2_scales + gemm_tile.expert * hidden, gemm_tile.column, gemm_tile.valid_rows,
-                    scratch, nullptr, nullptr, activation_clamp, fast_math);
-                __syncthreads();
-                const uint64_t scatter_begin = phase_profile_clock(profile);
-                compute_ticks += scatter_begin - compute_begin;
                 constexpr uint32_t row_lanes = columns / 8;
                 constexpr uint32_t rows_per_wave = kPackScatterRows ? kWarpSize / row_lanes : 1;
                 const uint32_t writer_lane = kPackScatterRows ? lane % row_lanes : lane;
                 const uint32_t first_row = wave * rows_per_wave + (kPackScatterRows ? lane / row_lanes : 0);
+                int4* scatter = nullptr;
+                if constexpr (Direct) {
+                    static_assert(rows == Waves * rows_per_wave);
+                    if (first_row < gemm_tile.valid_rows)
+                        scatter = reinterpret_cast<int4*>(scatter_rows[gemm_tile.pool_row + first_row]);
+                }
+                decode_pair32::tile<hidden, intermediate, columns, false, false, math_waves,
+                                    false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA>(
+                    reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
+                    slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
+                    l2_weights + static_cast<uint64_t>(Interleaved ? 0u : gemm_tile.expert) * (hidden * intermediate / 4 * (Compact ? 3 : 4)),
+                    l2_scales + gemm_tile.expert * hidden, gemm_tile.column, gemm_tile.valid_rows,
+                    scratch, nullptr, nullptr, activation_clamp, fast_math, gemm_tile.expert, experts_per_rank);
+                __syncthreads();
+                const uint64_t scatter_begin = phase_profile_clock(profile);
+                compute_ticks += scatter_begin - compute_begin;
                 for (uint32_t row = first_row; row < gemm_tile.valid_rows; row += Waves * rows_per_wave) {
-                    const auto metadata = *workspace.get_token_src_metadata_ptr(gemm_tile.pool_row + row);
+                    if constexpr (!Direct) {
+                        const auto metadata = *workspace.get_token_src_metadata_ptr(gemm_tile.pool_row + row);
+                        scatter = reinterpret_cast<int4*>(map_peer(
+                            slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
+                            metadata.rank_idx));
+                    }
                     const auto* input = reinterpret_cast<const int4*>(scratch + row * columns);
-                    auto* output = reinterpret_cast<int4*>(map_peer(
-                        slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
-                        metadata.rank_idx));
                     if (writer_lane < row_lanes)
-                        output[gemm_tile.column / 8 + writer_lane] = input[writer_lane];
+                        scatter[gemm_tile.column / 8 + writer_lane] = input[writer_lane];
                 }
                 __syncthreads();
                 scatter_ticks += phase_profile_clock(profile) - scatter_begin;
             };
-            if constexpr (overlap) {
+            if constexpr (overlap && !Interleaved) {
                 if (index >= split_start)
                     run_g2(std::integral_constant<uint32_t, g2_columns / 2>{});
                 else
@@ -1146,6 +1300,18 @@ void mega_moe_fp8_kernel_decode_tail32(
     }
     // Each scatter writer drains its own peer stores before joining the
     // agent-scope completion barrier. The selected CTA publishes rank completion.
+    // There is at most one combine chunk per wave in the fixed grid.
+    // Read local route validity before the rank barrier. Only payload reads
+    // depend on remote completion, and invalid slots must never reach an FMA.
+    uint32_t route_mask = 0;
+    if constexpr (Direct && !Compact) {
+        static_assert(kBlocks * Waves >= 32 * combine_chunks);
+        const uint32_t job = block * Waves + wave;
+        if (job < static_cast<uint32_t>(num_tokens) * combine_chunks) {
+            const auto* ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(job / combine_chunks);
+            route_mask = __ballot(lane < topk && ids[lane] >= 0);
+        }
+    }
     phase_profile_stamp(profile, 12);
     __threadfence_system();
     phase_profile_stamp(profile, 13);
@@ -1182,12 +1348,13 @@ void mega_moe_fp8_kernel_decode_tail32(
         // its bytes must not even reach an FMA because a stale NaN would
         // survive the zero weight. One warp-uniform pass builds the validity
         // mask that both the early-out and the selects below reuse.
-        const int64_t* topk_idx =
-            slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token);
-        uint32_t valid_mask = 0u;
-        #pragma unroll
-        for (uint32_t k = 0; k < topk; ++k)
-            valid_mask |= static_cast<uint32_t>(topk_idx[k] >= 0) << k;
+        uint32_t valid_mask = route_mask;
+        if constexpr (!Direct || Compact) {
+            const int64_t* topk_idx = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token);
+            #pragma unroll
+            for (uint32_t k = 0; k < topk; ++k)
+                valid_mask |= static_cast<uint32_t>(topk_idx[k] >= 0) << k;
+        }
         float values[8]{};
         // Fully unrouted token (the common case for graph-padded batches): the
         // weighted sum is exactly zero, so store zeros without issuing a load.
@@ -1225,6 +1392,27 @@ void mega_moe_fp8_kernel_decode_tail32(
     }
     phase_profile_stamp(profile, 7);
 #endif
+}
+
+template <uint32_t TopK, uint32_t Experts, uint32_t CUs, uint32_t Capacity>
+inline auto select_small_decode(bool compact, bool private_a)
+    -> decltype(&mega_moe_fp8_kernel_decode_tail32<TopK, 5120, 2304, Experts, 8, 3 * CUs, 16>) {
+    static_assert(decode_pair32::direct_topology(TopK, Experts, 8));
+    static_assert(decode_pair32::direct_capacity(Capacity));
+    constexpr auto grid = decode_pair32::small_raw_grid(TopK, CUs);
+    constexpr uint32_t blocks = 3u * CUs;
+    constexpr auto schedule = DecodeG1Schedule::Narrow;
+    if (!compact)
+        return mega_moe_fp8_kernel_decode_tail32<
+            TopK, 5120, 2304, Experts, 8, grid.blocks, 16, schedule,
+            true, true, false, false, true, Capacity, false, CUs, grid.waves == 8>;
+    if (private_a)
+        return mega_moe_fp8_kernel_decode_tail32<
+            TopK, 5120, 2304, Experts, 8, blocks, 16, schedule,
+            true, true, false, true, true, Capacity, true>;
+    return mega_moe_fp8_kernel_decode_tail32<
+        TopK, 5120, 2304, Experts, 8, blocks, 16, schedule,
+        true, true, false, true, true, Capacity>;
 }
 
 } // namespace deep_gemm::mega::hcu::tail32
