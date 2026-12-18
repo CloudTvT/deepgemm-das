@@ -5,7 +5,9 @@ name: DeepGEMM CI
 on:
   pull_request_target:
     branches: [main]
-    types: [labeled]
+    types: [labeled, closed]
+  schedule:
+    - cron: '23 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -96,6 +98,10 @@ jobs:
       DTK_VERSION: ${{ matrix.version.dtk }}
       PY_VERSION: ${{ matrix.version.python }}
       TORCH_VERSION: ${{ matrix.version.torch }}
+      SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+      WHEEL_ID: dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
+      STAGING_DIR: >-
+        /ci_public/deepgemm-das/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('sha-{0}', needs.authorize.outputs.source_sha) }}/dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4.4.0
@@ -107,7 +113,38 @@ jobs:
         shell: bash
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      - name: Restore wheel from /ci_public cache
+        id: cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /ci_public/deepgemm-das ]]; then
+            find /ci_public/deepgemm-das -mindepth 1 -maxdepth 3 -type d \
+              \( -name '.tmp.*' -o -name '.old.*' -o -name '.lock.*' \) -mmin +1440 \
+              -exec rm -rf -- {} +
+          fi
+          hit=false
+          info="${STAGING_DIR}/build-info.txt"
+          if [[ -f "${info}" && -f "${STAGING_DIR}/ci-merge-sha" ]]; then
+            wheel_name="$(sed -n 's/^wheel=//p' "${info}")"
+            wheel_sha="$(sed -n 's/^sha256=//p' "${info}")"
+            if grep -qx "wheel_id=${WHEEL_ID}" "${info}" \
+              && grep -qx "source_sha=${SOURCE_SHA}" "${info}" \
+              && [[ -n "${wheel_name}" && -f "${STAGING_DIR}/${wheel_name}" ]] \
+              && printf '%s  %s\n' "${wheel_sha}" "${wheel_name}" | (cd "${STAGING_DIR}" && sha256sum -c --status); then
+              hit=true
+            fi
+          fi
+          if [[ "${hit}" == true ]]; then
+            echo "Reusing cached wheel at ${STAGING_DIR}"
+            echo "hit=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Cache miss for ${STAGING_DIR}"
+            echo "hit=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Prepare DTK and Python environment
+        if: steps.cache.outputs.hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -134,6 +171,7 @@ jobs:
           python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
 
       - name: Build manylinux wheel
+        if: steps.cache.outputs.hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -141,13 +179,98 @@ jobs:
           bash ci_script/build_wheel_and_manylinux.sh
           git rev-parse HEAD > dist/ci-merge-sha
 
+      - name: Stage wheel to /ci_public
+        if: steps.cache.outputs.hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel_path="$(ls dist/*manylinux*.whl)"
+          wheel_name="$(basename "${wheel_path}")"
+          IFS='-' read -r dist_name pkg_version py_tag abi_tag platform_tag extra <<< "${wheel_name}"
+          if [[ -n "${extra:-}" || -z "${platform_tag:-}" ]]; then
+            echo "::error::Unexpected wheel filename format: ${wheel_name}"
+            exit 1
+          fi
+          # Embed dtk/python/torch in the wheel build tag so parallel matrix
+          # builds remain distinguishable even outside the staging directory.
+          build_tag="0$(printf '%s' "${WHEEL_ID}" | tr '.-' '__')"
+          if [[ ! "${build_tag}" =~ ^0[0-9A-Za-z_]+$ ]]; then
+            echo "::error::Invalid wheel build tag: ${build_tag}"
+            exit 1
+          fi
+          unique_name="${dist_name}-${pkg_version}-${build_tag}-${py_tag}-${abi_tag}-${platform_tag}"
+          mv -- "${wheel_path}" "dist/${unique_name}"
+          wheel_sha="$(sha256sum "dist/${unique_name}" | awk '{print $1}')"
+          {
+            printf 'wheel_id=%s\n' "${WHEEL_ID}"
+            printf 'source_sha=%s\n' "${SOURCE_SHA}"
+            printf 'dtk=%s\n' "${DTK_VERSION}"
+            printf 'python=%s\n' "${PY_VERSION}"
+            printf 'torch=%s\n' "${TORCH_VERSION}"
+            printf 'wheel=%s\n' "${unique_name}"
+            printf 'sha256=%s\n' "${wheel_sha}"
+          } > dist/build-info.txt
+          parent="$(dirname "${STAGING_DIR}")"
+          mkdir -p "${parent}"
+          lock="${parent}/.lock.${WHEEL_ID}"
+          locked=false
+          for _ in $(seq 1 60); do
+            if mkdir "${lock}" 2>/dev/null; then
+              locked=true
+              break
+            fi
+            if find "${lock}" -maxdepth 0 -mmin +10 -print -quit | grep -q .; then
+              rm -rf -- "${lock}"
+              continue
+            fi
+            sleep 2
+          done
+          if [[ "${locked}" != true ]]; then
+            echo "::error::Timed out waiting for staging lock ${lock}"
+            exit 1
+          fi
+          trap 'rmdir "${lock}" 2>/dev/null || true' EXIT
+          tmp="${parent}/.tmp.${WHEEL_ID}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.$$"
+          rm -rf -- "${tmp}"
+          mkdir -p "${tmp}"
+          cp "dist/${unique_name}" dist/ci-merge-sha dist/build-info.txt "${tmp}/"
+          test -f "${tmp}/${unique_name}"
+          test -f "${tmp}/ci-merge-sha"
+          test -f "${tmp}/build-info.txt"
+          if [[ -f "${STAGING_DIR}/build-info.txt" ]] \
+            && grep -qx "wheel_id=${WHEEL_ID}" "${STAGING_DIR}/build-info.txt" \
+            && grep -qx "source_sha=${SOURCE_SHA}" "${STAGING_DIR}/build-info.txt"; then
+            # Another run already staged this commit for the same PR/variant.
+            rm -rf -- "${tmp}"
+          else
+            # Replace any package left from an older commit of this PR.
+            old="${parent}/.old.${WHEEL_ID}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.$$"
+            rm -rf -- "${old}"
+            if [[ -e "${STAGING_DIR}" ]]; then
+              mv -T -- "${STAGING_DIR}" "${old}"
+            fi
+            if ! mv -T -- "${tmp}" "${STAGING_DIR}"; then
+              if [[ -e "${old}" && ! -e "${STAGING_DIR}" ]]; then
+                mv -T -- "${old}" "${STAGING_DIR}" || true
+              fi
+              rm -rf -- "${tmp}"
+              echo "::error::Failed to publish wheel to ${STAGING_DIR}"
+              exit 1
+            fi
+            rm -rf -- "${old}"
+          fi
+          rmdir "${lock}" 2>/dev/null || true
+          trap - EXIT
+
       - name: Upload wheel
+        if: steps.cache.outputs.hit != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: deepgemm-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
           path: |
             dist/*manylinux*.whl
             dist/ci-merge-sha
+            dist/build-info.txt
           if-no-files-found: error
           overwrite: true
           retention-days: 7
@@ -179,6 +302,10 @@ jobs:
       TORCH_VERSION: ${{ matrix.version.torch }}
       CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner.tag, matrix.version.dtk, matrix.version.torch, matrix.version.python) }}
       CI_TEST_BRANCH: ci-${{ matrix.runner.tag }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+      WHEEL_ID: dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
+      STAGING_DIR: >-
+        /ci_public/deepgemm-das/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('sha-{0}', needs.authorize.outputs.source_sha) }}/dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4.4.0
@@ -186,11 +313,32 @@ jobs:
           ref: ${{ needs.authorize.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Download wheel
-        uses: actions/download-artifact@v4
-        with:
-          name: deepgemm-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
-          path: dist
+      - name: Fetch wheel from /ci_public
+        shell: bash
+        run: |
+          set -euo pipefail
+          info="${STAGING_DIR}/build-info.txt"
+          if [[ ! -f "${info}" || ! -f "${STAGING_DIR}/ci-merge-sha" ]]; then
+            echo "::error::Cached wheel metadata not found at ${STAGING_DIR}"
+            exit 1
+          fi
+          if ! grep -qx "wheel_id=${WHEEL_ID}" "${info}" \
+            || ! grep -qx "source_sha=${SOURCE_SHA}" "${info}"; then
+            echo "::error::Cached wheel at ${STAGING_DIR} does not match ${WHEEL_ID} / ${SOURCE_SHA}"
+            exit 1
+          fi
+          wheel_name="$(sed -n 's/^wheel=//p' "${info}")"
+          wheel_sha="$(sed -n 's/^sha256=//p' "${info}")"
+          if [[ -z "${wheel_name}" || ! -f "${STAGING_DIR}/${wheel_name}" ]]; then
+            echo "::error::Cached wheel file missing at ${STAGING_DIR}/${wheel_name}"
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${wheel_sha}" "${wheel_name}" | (cd "${STAGING_DIR}" && sha256sum -c --status); then
+            echo "::error::Cached wheel checksum mismatch at ${STAGING_DIR}/${wheel_name}"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${STAGING_DIR}/${wheel_name}" "${STAGING_DIR}/ci-merge-sha" "${info}" dist/
 
       - name: Verify the wheel matches this tree
         shell: bash
@@ -318,6 +466,56 @@ jobs:
           printf 'Authorization: %s\nBuild wheels:  %s\nOperator tests: %s\n' \
             "${AUTHORIZE_RESULT}" "${BUILD_RESULT}" "${TEST_RESULT}"
           [[ "${AUTHORIZE_RESULT}" == success && "${BUILD_RESULT}" == success && "${TEST_RESULT}" == success ]]
+
+  cleanup-pr-staging:
+    name: Clean up closed PR staging
+    if: ${{ github.event_name == 'pull_request_target' && github.event.action == 'closed' }}
+    runs-on: hygon-cpu
+    timeout-minutes: 10
+    steps:
+      - name: Remove PR staging directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "/ci_public/deepgemm-das/pr-${{ github.event.pull_request.number }}"
+
+  prune-staging:
+    name: Prune stale /ci_public staging
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: hygon-cpu
+    timeout-minutes: 10
+    steps:
+      - name: Remove stale temp files and closed PR staging
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root=/ci_public/deepgemm-das
+          [[ -d "${root}" ]] || exit 0
+          # Only incomplete temp/backup/lock entries are pruned by age.
+          # Complete PR packages are kept until the PR is closed.
+          find "${root}" -mindepth 1 -maxdepth 3 -type d \
+            \( -name '.tmp.*' -o -name '.old.*' -o -name '.lock.*' \) \
+            -mmin +1440 -exec rm -rf -- {} +
+          find "${root}" -mindepth 1 -maxdepth 1 -type d -name 'sha-*' \
+            -mmin +10080 -exec rm -rf -- {} +
+          shopt -s nullglob
+          for dir in "${root}"/pr-*; do
+            pr="${dir##*/pr-}"
+            [[ "${pr}" =~ ^[0-9]+$ ]] || continue
+            if ! response="$(curl -fsS --retry 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${pr}")"; then
+              echo "::warning::Unable to query PR ${pr}; keeping ${dir}"
+              continue
+            fi
+            state="$(printf '%s' "${response}" | sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)"
+            if [[ "${state}" == closed ]]; then
+              rm -rf -- "${dir}"
+            fi
+          done
 
   cleanup-label:
     name: Cleanup CI label
