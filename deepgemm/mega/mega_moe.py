@@ -15,6 +15,7 @@ The implementation follows the SM90 MegaMoE single-kernel flow, with:
   - DeepEP warp_reduce for 64-lane reductions
 """
 
+import math
 import os
 import torch
 import torch.distributed as dist
@@ -139,6 +140,12 @@ def _require_fabric_support() -> None:
 #                              silently switch backends, because the weights
 #                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
+#   MEGAMOE_W8A8_DECODE_INTERLEAVE=1
+#                              interleave V4.1 EPLB weights at load time.
+#                              Requires fixed expert placement.
+#   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
+#                              store compact FP8 payloads in shape-preserving
+#                              pair32 tensors for fixed-placement inference.
 # ---------------------------------------------------------------------------
 # Compiled decode shapes: (num_topk, hidden, intermediate_hidden).  Exact
 # (experts_per_rank, num_ranks) topologies use specialized decode kernels;
@@ -155,6 +162,8 @@ _DECODE_MAX_EXPERTS_PER_RANK = 256
 _DECODE_PHASED_DEFAULT_THRESHOLD = 256
 _DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
+_DECODE_INTERLEAVE = os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
+_DECODE_COMPACT_CARRIER = os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1"
 # Capacity hint for APIs that run before a SymmBuffer exists (notably the
 # weight packer).  SymmBuffer also refreshes it, so late callers stay in sync.
 _DECODE_PHASED_MAX_TOKENS_HINT: Optional[int] = None
@@ -889,15 +898,17 @@ def transform_int8_weights_for_mega_moe(
 
 
 def interleave_gate_up_weights(
-    l1_weights: torch.Tensor,  # [E, 2*ih, K] BF16
+    l1_weights: torch.Tensor,  # [E, 2*ih, K]
+    *,
+    granularity: int = 8,
 ) -> torch.Tensor:
-    """Interleave gate/up rows with granularity 8 in the N (output) dimension.
+    """Interleave gate/up rows in the N (output) dimension.
 
     Input layout (separated halves):
       rows [0, ih)       = gate weights
       rows [ih, 2*ih)    = up weights
 
-    Output layout (interleaved, granularity 8):
+    Default output layout (granularity 8):
       rows [0, 8)        = gate[0:8]
       rows [8, 16)       = up[0:8]
       rows [16, 24)      = gate[8:16]
@@ -910,26 +921,23 @@ def interleave_gate_up_weights(
     E, N, K = l1_weights.shape
     assert N % 2 == 0, f"N must be even, got {N}"
     ih = N // 2
-    assert ih % 8 == 0, f"intermediate_hidden must be divisible by 8, got {ih}"
-    gate = l1_weights[:, :ih, :]  # [E, ih, K]
-    up = l1_weights[:, ih:, :]    # [E, ih, K]
-    # Reshape to groups of 8, stack gate/up, then interleave
-    gate = gate.reshape(E, ih // 8, 8, K)
-    up = up.reshape(E, ih // 8, 8, K)
-    # Stack: [E, ih//8, 2, 8, K] → [E, ih//8, 16, K] → [E, 2*ih, K]
-    interleaved = torch.stack([gate, up], dim=2)  # [E, ih//8, 2, 8, K]
-    interleaved = interleaved.reshape(E, 2 * ih, K)
+    assert ih % granularity == 0, f"intermediate_hidden must be divisible by {granularity}, got {ih}"
+    gate = l1_weights[:, :ih, :].reshape(E, ih // granularity, granularity, K)
+    up = l1_weights[:, ih:, :].reshape(E, ih // granularity, granularity, K)
+    interleaved = torch.stack([gate, up], dim=2).reshape(E, N, K)
     return interleaved.contiguous()
 
 
 def interleave_gate_up_scales(
     l1_scales: torch.Tensor,  # [E, 2*ih] FP32
+    *,
+    granularity: int = 8,
 ) -> torch.Tensor:
-    """Interleave gate/up per-channel scales with granularity 8.
+    """Interleave gate/up per-channel scales.
 
     Must match the weight interleaving from interleave_gate_up_weights.
     """
-    return interleave_gate_up_weights(l1_scales.unsqueeze(-1)).squeeze(-1)
+    return interleave_gate_up_weights(l1_scales.unsqueeze(-1), granularity=granularity).squeeze(-1)
 
 
 def tile256_gate_up(x: torch.Tensor) -> torch.Tensor:
@@ -1012,27 +1020,45 @@ def transform_weights_for_mega_moe(
     l2_weights,
     mode: str = "w8a8",
     tile256: bool = True,
+    *,
+    l1_gate_up_same_lane: Optional[bool] = None,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
-    Signature and return convention are unchanged.  Which BYTE LAYOUT is
-    produced is decided by the same env/capacity+shape predicate as the
-    SymmBuffer, so the caller stays unaware:
+    By default the SymmBuffer selection determines the weight layout:
 
       decode selected (explicit MEGAMOE_W8A8_DECODE_OPT_ENABLE=1, or auto when the
         recorded capacity is <= threshold) and this model shape has a compiled
         decode instance -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16] with the
         gate/up halves SEPARATED (what the decode phased tile consumes).
-      otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16] with gate/up
-        interleaved at granularity 8 (what the unified LL/HT kernels consume).
+      otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16].
 
     The capacity hint comes from ``set_megamoe_w8a8_decode_opt_max_tokens`` (or a
     SymmBuffer that was created first). Without a hint, FP8 assumes a capacity
     of 256, and INT8 retains W6 unless decode is explicitly enabled.
 
+    FP8 unified L1 uses the weight layout compiled for its shape. The
+    same-lane layout interleaves 16 gate/up channels and carries a trailing
+    singleton layout tag. L2 uses ordinary w6.
+
+    Setting ``MEGAMOE_W8A8_DECODE_INTERLEAVE=1`` before import
+    interleaves V4.1 EPLB weights across experts. This requires fixed placement.
+    Do not swap individual experts after packing. The uncompressed tensor
+    has shape [E, K/64, N/32, 4, 2, 16, 16] and preserves all FP8 bits.
+    When compact FP8 is enabled, layers outside the lossless palette
+    still use the interleaved 8-bit layout on that rank.
+
+    Setting ``MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1`` before import lets FP8
+    phased decode store a lossless compact payload inside the original pair32
+    allocation. Tensor shapes and scale tensors stay compatible with loaders
+    that attach a reshape of the packed storage to the model parameters.
+    This mode requires fixed expert placement and parameter aliases used
+    only for bookkeeping. The packed values are consumed by phased decode.
+
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
+      l1_gate_up_same_lane: optional assertion of the compiled FP8 layout.
 
     ``mode="w4a8"`` switches to the W4A8 pack (u4 -> HIPC N32, no Marlin w6)
     and returns the same ``((w, sf), (w, sf))`` shape.
@@ -1046,6 +1072,8 @@ def transform_weights_for_mega_moe(
       ``(l1_w, l2_w)`` for bare-tensor inputs.
     """
     if mode in ("w4a8", "wfp4a8"):
+        if l1_gate_up_same_lane:
+            raise ValueError("same-lane gate/up is only supported for unified FP8 weights")
         packed = _transform_w4a8_weights_for_mega_moe(l1_weights, l2_weights, tile256)
         if mode == "w4a8":
             if (
@@ -1132,6 +1160,27 @@ def transform_weights_for_mega_moe(
         and _weight_shape_is_decode_capable(l1_weights, l2_weights)
     )
 
+    fp8_weights = l1_weights.dtype == torch.float8_e4m3fn and l2_weights.dtype == torch.float8_e4m3fn
+    can_pack_same_lane = getattr(_C, "_can_pack_fp8_unified_same_lane", None)
+    if fp8_weights and not use_decode_pack and can_pack_same_lane is not None:
+        compiled_same_lane = can_pack_same_lane(l1_weights.size(1), l1_weights.size(2))
+        if l1_gate_up_same_lane is not None and l1_gate_up_same_lane != compiled_same_lane:
+            raise ValueError(
+                f"FP8 unified L1 uses l1_gate_up_same_lane={compiled_same_lane} for this shape. "
+                "Omit l1_gate_up_same_lane to use the compiled layout."
+            )
+        l1_gate_up_same_lane = compiled_same_lane
+    elif l1_gate_up_same_lane is None:
+        l1_gate_up_same_lane = False
+
+    if l1_gate_up_same_lane:
+        if not fp8_weights:
+            raise ValueError("same-lane gate/up requires FP8 weights")
+        if use_decode_pack:
+            raise ValueError("same-lane gate/up requires the unified LL/HT path. Disable phased decode before packing.")
+        if l1_weights.size(1) % 256 != 0 or l1_weights.size(2) % 64 != 0:
+            raise ValueError("same-lane gate/up requires L1 compatible with 256-column LL tiles and K64 packing")
+
     if use_decode_pack:
         # The decode tile consumes separated gate/up halves, so the weights and
         # their per-channel scales are packed as-is (NO granularity-8
@@ -1140,6 +1189,18 @@ def transform_weights_for_mega_moe(
         pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
         l1_packed = pack(l1_weights.contiguous().clone())
         l2_packed = pack(l2_weights.contiguous().clone())
+        interleave_raw = fp8_weights and _DECODE_INTERLEAVE and _can_interleave_decode(l1_packed, l2_packed)
+        if _DECODE_COMPACT_CARRIER and not is_int8:
+            compact_l1, compact_l2 = compact_fp8_decode_weights(l1_packed, l2_packed)
+            if compact_l1 is not l1_packed:
+                _store_compact_decode_payload(l1_packed, compact_l1)
+                _store_compact_decode_payload(l2_packed, compact_l2)
+                interleave_raw = False
+        if interleave_raw:
+            l1_packed = _C._pack_interleaved_decode(l1_packed, False)
+            l2_packed = _C._pack_interleaved_decode(l2_packed, False)
+            for packed in (l1_packed, l2_packed):
+                packed.untyped_storage()._deepgemm_decode_payload = (packed.numel(), tuple(packed.shape))
         if l1_sf is None and l2_sf is None:
             return l1_packed, l2_packed
         return (l1_packed, l1_sf), (l2_packed, l2_sf)
@@ -1148,16 +1209,102 @@ def transform_weights_for_mega_moe(
     # GEMM packers produce pair32 for the phased decode layout.
     from deepgemm.m_group_gemm import pack_int8_weight_w6_ll as marlin_pack
 
-    # L1: interleave gate/up (granularity 8) so each BLOCK_N tile holds
-    # equal gate/up columns -> per-tile SwiGLU in the L1 epilogue.
-    l1_w6 = marlin_pack(interleave_gate_up_weights(l1_weights).contiguous().clone())
+    granularity = 16 if l1_gate_up_same_lane else 8
+    l1_w6 = marlin_pack(interleave_gate_up_weights(l1_weights, granularity=granularity))
+    if l1_gate_up_same_lane:
+        l1_w6 = l1_w6.unsqueeze(-1)
     if l1_sf is not None:
-        l1_sf = interleave_gate_up_scales(l1_sf)
+        l1_sf = interleave_gate_up_scales(l1_sf, granularity=granularity)
     l2_w6 = marlin_pack(l2_weights.contiguous().clone())
 
     if l1_sf is None and l2_sf is None:
         return l1_w6, l2_w6
     return (l1_w6, l1_sf), (l2_w6, l2_sf)
+
+
+def _can_interleave_decode(l1: torch.Tensor, l2: torch.Tensor) -> bool:
+    return (
+        hasattr(_C, "_pack_interleaved_decode")
+        and l1.dim() == l2.dim() == 7
+        and l1.shape[0] == l2.shape[0] and l1.shape[0] in (20, 52)
+        and l1.shape[1:3] == (80, 144) and l2.shape[1:3] == (36, 160)
+        and l1.shape[3:] == l2.shape[3:]
+        and l1.shape[3:] in ((2, 4, 16, 16), (4, 2, 16, 16))
+    )
+
+
+def _store_compact_decode_payload(carrier: torch.Tensor, packed: torch.Tensor) -> None:
+    # Encode into separate buffers before writing either carrier. The forward
+    # path reuses the detached prefix view without allocating or copying.
+    storage = carrier.untyped_storage()
+    payload = carrier.view(-1)[:packed.numel()].view(packed.shape).detach()
+    payload.view(torch.uint8).copy_(packed.view(torch.uint8))
+    storage._deepgemm_decode_payload = (carrier.numel(), tuple(packed.shape))
+    carrier._deepgemm_decode_payload_view = payload
+
+
+def _decode_payload(weight: torch.Tensor) -> torch.Tensor:
+    payload = getattr(weight, "_deepgemm_decode_payload_view", None)
+    if payload is not None:
+        return payload
+    # A reshape or .data alias can lose tensor attributes. The format marker
+    # belongs to the backing storage and still identifies a full-size alias.
+    layout = getattr(weight.untyped_storage(), "_deepgemm_decode_payload", None)
+    if layout is None:
+        return weight
+    original_numel, shape = layout
+    if (weight.dtype != torch.float8_e4m3fn or not weight.is_contiguous() or weight.storage_offset() != 0):
+        raise ValueError("Decode storage requires a contiguous FP8 alias at offset zero")
+    if tuple(weight.shape) == shape:
+        return weight
+    if weight.numel() != original_numel:
+        raise ValueError("Decode storage requires the full weight alias")
+    payload = weight.view(-1)[:math.prod(shape)].view(shape).detach()
+    weight._deepgemm_decode_payload_view = payload
+    return payload
+
+
+def compact_fp8_decode_weights(
+    l1: torch.Tensor, l2: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Losslessly shrink a pair of FP8 phased-decode weights at model load.
+
+    Pass the packed weight tensors from `transform_weights_for_mega_moe`.
+    The scales are unchanged. When both tensors can be encoded, their last
+    pair32 dimension shrinks from 16 to 12. Otherwise return both inputs as-is.
+    Use this with callers that can store the smaller tensors and keep expert
+    placement fixed, since encoding can succeed on only some ranks.
+    """
+    original = l1, l2
+    if _DECODE_COMPACT_CARRIER or _DECODE_INTERLEAVE:
+        l1, l2 = _decode_payload(l1), _decode_payload(l2)
+        compact_l1 = l1.ndim == 7 and l1.shape[-1] == 12
+        compact_l2 = l2.ndim == 7 and l2.shape[-1] == 12
+        if compact_l1 or compact_l2:
+            if not (compact_l1 and compact_l2 and l1.shape[3:5] == l2.shape[3:5]):
+                raise ValueError("Compact decode weights require matching L1 and L2 payloads")
+            return l1, l2
+
+    interleave = _can_interleave_decode(l1, l2) and (_DECODE_INTERLEAVE or l1.size(3) == 4)
+    pack = getattr(_C, "_pack_decode_palette", None)
+    if pack is None or any(
+        weight.dtype != torch.float8_e4m3fn
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or weight.dim() != 7
+        or (not interleave and weight.shape[-4:] != (2, 4, 16, 16))
+        or weight.numel() == 0
+        for weight in (l1, l2)
+    ):
+        return original
+
+    compact_l1 = _C._pack_interleaved_decode(l1, True) if interleave else pack(l1)
+    if compact_l1.size(-1) == 16:
+        return original
+    compact_l2 = _C._pack_interleaved_decode(l2, True) if interleave else pack(l2)
+    if compact_l2.size(-1) == 16:
+        return original
+    return compact_l1, compact_l2
 
 
 # DG_MEGA_TOPK_STATS=<dir>: per-call topk send histogram capture.
@@ -1489,10 +1636,9 @@ def fp8_mega_moe(
     DG_MEGA_HT_THRESHOLD=192 capacity gate on the 8-rank shape) selects
     the HT family (BM64/BM128), below selects LL (BM16/32).  Selection
     is receiver-local: ranks may pick different families/tiles under
-    imbalanced loads.  Both families consume the same Marlin w6 weight
-    layout [E, K/64, N/16, 4, 16, 16] produced by
-    ``transform_weights_for_mega_moe`` (a flat 3D view of the same
-    storage is also accepted).
+    imbalanced loads. Both families use the same per-shape weight layout.
+    Pack the original weights with ``transform_weights_for_mega_moe``.
+    Same-lane FP8 L1 weights must keep the trailing singleton layout tag.
 
     Config-selection token source (for expected tokens/expert):
       - tokens_all_ranks >= 0: exact cross-rank token total (explicit).
@@ -1500,18 +1646,23 @@ def fp8_mega_moe(
       - default: this rank's actual num_tokens (same as NV).
       - DG_MEGA_CFG_ACTUAL=0: num_max_tokens_per_rank (capacity upper bound).
 
+    Compatible W8A8 FP8 HT tiles use full-row dynamic activation
+    quantization. LL uses dynamic group scales. Supported unified FP8
+    shapes return INT8 combine data across LL and HT. Requesting fixed L1 scales via
+    MEGAMOE_W8A8_FIXED_SCALE_ENABLE=1 or FP8 return via
+    MEGAMOE_W8A8_COMBINE_INT8_RETURN=0 emits a warning.
+
     Args:
       y:               output [num_tokens, hidden] BF16
-      l1_weights:      gate/up projection -- (w6, sf) tuple from
-                       transform_weights_for_mega_moe, or a bare w6
-                       [E, K/64, N/16, 4, 16, 16] tensor (then pass
-                       l1_weights_sf explicitly)
-      l2_weights:      down projection -- same convention as l1_weights
+      l1_weights:      packed gate/up projection from transform_weights_for_mega_moe.
+                       Pass a (weight, scale) tuple or supply l1_weights_sf explicitly.
+      l2_weights:      packed down projection and its scales, using the same argument convention.
       sym_buffer:      SymmBuffer (HIP IPC symmetric buffer); num_experts
                        and num_topk are taken from it unless overridden
       activation_clamp: SwiGLU input clamp (default 10.0; inf = no clamp).
                        Gate is upper-clamped; up is clamped symmetrically.
-      fast_math:       use fast math (expf, fast_rcp)
+      fast_math:       use fast math (expf, fast_rcp), including the
+                       specialized SwiGLU path on compatible HT tiles
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
                        if False, use W8A8-FP8 (fp8 MMA + fp8 quant)
       l1_weights_sf:   per-channel scale [E_per_rank, 2*ih] FP32
@@ -1549,6 +1700,9 @@ def fp8_mega_moe(
         l1_weights, l1_weights_sf = l1_weights
     if isinstance(l2_weights, tuple):
         l2_weights, l2_weights_sf = l2_weights
+    if _DECODE_COMPACT_CARRIER or _DECODE_INTERLEAVE:
+        l1_weights = _decode_payload(l1_weights)
+        l2_weights = _decode_payload(l2_weights)
     if num_experts is None:
         num_experts = sym_buffer.num_experts
     if num_topk is None:

@@ -113,6 +113,23 @@ struct BufferSlices {
     Buffer decode_l2_sf_buffer;
 };
 
+// Keep routing metadata and atomics at their original offsets. Only the
+// start of the data section moves. Use identical offsets in the size
+// calculation and the host and device views, including the IPC header.
+__host__ __device__ static inline bool align_ht_data_sections(
+    uint32_t ranks, uint32_t experts, uint32_t capacity, uint32_t topk,
+    uint32_t hidden, uint32_t intermediate) {
+    return ranks == 8 && experts == 416 && topk == 6 &&
+           hidden == 5120 && intermediate == 2304 &&
+           capacity >= 1024 && capacity % 64 == 0;
+}
+
+__host__ __device__ static inline uint64_t ipc_header_bytes(uint32_t num_ranks);
+__host__ __device__ static inline uint64_t ht_ipc_padding(uint64_t workspace_bytes, uint32_t ranks) {
+    const uint64_t first = ipc_header_bytes(ranks) + workspace_bytes;
+    return align_u64(first, 128) - first;
+}
+
 // Size of the IPC (P2P) portion: workspace + input areas + combine area
 __host__ __device__ static inline
 uint64_t get_ipc_buffer_total_bytes(
@@ -130,6 +147,9 @@ uint64_t get_ipc_buffer_total_bytes(
     const DataLayout input_topk_idx_layout(num_topk * sizeof(int64_t), false);
 
     uint64_t offset = workspace_bytes;
+    if (align_ht_data_sections(num_ranks, num_experts, num_max_tokens_per_rank,
+                                             num_topk, hidden, intermediate_hidden))
+        offset += ht_ipc_padding(workspace_bytes, num_ranks);
 
     // Registered input area (P2P — written/read by remote ranks via sym.map)
     Buffer input_token_buffer(fp8_token_layout, 1, num_max_tokens_per_rank, nullptr);
@@ -216,6 +236,10 @@ uint64_t get_local_buffer_total_bytes(
     // Local sync workspace (grid sync, send count, L1/L2 arrival, quant_done,
     // token_src_metadata) occupies the head of the local buffer.
     uint64_t offset = workspace.get_local_num_bytes();
+    if (num_sms == 64 && !workspace.has_l1_ring &&
+        align_ht_data_sections(num_ranks, num_experts, num_max_tokens_per_rank,
+                                             num_topk, hidden, intermediate_hidden))
+        offset = align_u64(offset, 128);
 
     // L1 pool area (local — GEMM A matrix, no P2P access).
     // Ring-capped at the 16K-token-equivalent pool when the full pool exceeds it.
@@ -304,7 +328,11 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
     const uint32_t num_max_pool_tokens = workspace.num_max_pool_blocks * kMinCandidateBlockM;
 
     // --- IPC (P2P) region: slice from ipc_workspace_base ---
+    const bool pad_data = num_sms == 64 && !workspace.has_l1_ring &&
+        align_ht_data_sections(num_ranks, num_experts, num_max_tokens_per_rank,
+                                             num_topk, hidden, intermediate_hidden);
     uint8_t* ipc_ptr = static_cast<uint8_t*>(workspace.get_end_ptr());
+    if (pad_data) ipc_ptr += ht_ipc_padding(workspace.get_num_bytes(), num_ranks);
 
     Buffer input_token_buffer(fp8_token_layout, 1, num_max_tokens_per_rank, ipc_ptr);
     ipc_ptr = static_cast<uint8_t*>(input_token_buffer.get_end_ptr());
@@ -318,7 +346,9 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
 
     // --- Local (non-P2P) region: slice from local_base ---
     // Head of local_base is reserved for the local sync workspace.
-    uint8_t* lcl_ptr = local_base + workspace.get_local_num_bytes();
+    uint64_t data_begin = workspace.get_local_num_bytes();
+    if (pad_data) data_begin = align_u64(data_begin, 128);
+    uint8_t* lcl_ptr = local_base + data_begin;
 
     // L1 staging buffers are ring-capped: at large token counts they hold only
     // the 16K-token-equivalent pool and are recycled by the pull<->L1 handshake.
