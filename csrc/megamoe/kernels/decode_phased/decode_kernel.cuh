@@ -295,7 +295,7 @@ __device__ __forceinline__ ExpertTileFold<kExpertsPerLane> decode_expert_tile_fo
     return f;
 }
 
-template <uint32_t kExpertsPerLane>
+template <uint32_t kExpertsPerLane, uint32_t ColumnsPerGroup = 0>
 __device__ __forceinline__ PhaseGemmTile phase_gemm_tile(
     uint32_t index, const ExpertTileFold<kExpertsPerLane>& f,
     uint32_t experts_per_rank, uint32_t Columns, uint32_t Rows) {
@@ -310,10 +310,18 @@ __device__ __forceinline__ PhaseGemmTile phase_gemm_tile(
             const uint32_t owner = __builtin_amdgcn_readfirstlane(__builtin_ctzll(selected));
             expert = s * kWarpSize + owner;   // global expert id, not the local lane
             const uint32_t expert_count = __shfl(f.count[s], owner, kWarpSize);
-            const uint32_t expert_groups = ceil_div_u32(expert_count, Rows);
             const uint32_t local = index - __shfl(f.tile_start[s], owner, kWarpSize);
-            column = local / expert_groups;
-            const uint32_t m = local - column * expert_groups;
+            uint32_t m;
+            if constexpr (ColumnsPerGroup) {
+                // Each streaming quantization job waits on a consecutive
+                // range of tiles, even when the expert spans many M tiles.
+                m = local / ColumnsPerGroup;
+                column = local % ColumnsPerGroup;
+            } else {
+                const uint32_t groups = ceil_div_u32(expert_count, Rows);
+                column = local / groups;
+                m = local - column * groups;
+            }
             pool_row = (__shfl(f.group_start[s], owner, kWarpSize) + m) * Rows;
             valid_rows = constexpr_min(Rows, expert_count - m * Rows);
         }
@@ -749,10 +757,10 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
           bool kIsInt8 = false, bool Compact = false, bool Interleaved = false,
           uint32_t StaticCapacity = 0, bool PrivateA = false,
-          uint32_t WorkspaceCUs = 0, bool WideGrid = false>
+          uint32_t WorkspaceCUs = 0, bool WideGrid = false, bool Grouped = false>
 __global__ __attribute__((aligned(4096)))
 __launch_bounds__((kBlockM == 48 || WideGrid ? 8u : 4u) * kWarpSize,
-                  kBlockM == 48 ? kDecodeBM48CTAsPerCU : (WideGrid ? 1u : 3u))
+                  kBlockM == 48 ? kDecodeBM48CTAsPerCU : (WideGrid ? (Grouped ? 2u : 1u) : 3u))
 void mega_moe_fp8_kernel_decode_tail32(
     hip_bfloat16* y, const char* l1_weights, const char* l2_weights,
     const float* l1_scales, const float* l2_scales,
@@ -807,6 +815,12 @@ void mega_moe_fp8_kernel_decode_tail32(
     static_assert(intermediate % (kQuantLanes * 8u) == 0);
     // The grid can use fewer CTAs than the workspace was sized for.
     constexpr uint32_t workspace_cus = WorkspaceCUs ? WorkspaceCUs : kBlocks / CTAsPerCU;
+    constexpr bool stream = Grouped && Direct && kNumExpertsPerRank != 0 && workspace_cus == 64;
+    static_assert(!stream || (kSchedule == DecodeG1Schedule::Narrow && WideGrid && !Compact));
+    // Streaming G1 needs one 32-bit progress word per CTA. The non-ring
+    // pool has at least this many rows before rounding to whole blocks.
+    static_assert(!stream || kBlocks * kMinCandidateBlockM <=
+        kNumRanks * StaticCapacity * kNumTopk + kNumExpertsPerRank * (kMaxCandidateBlockM - 1));
     static_assert(kBlocks <= 65535 && kBlocks <= workspace_cus * CTAsPerCU);
     static_assert(!PrivateA || (Interleaved && Compact && rows == 16));
     constexpr uint32_t g1_columns = (Interleaved && ((Compact && !PrivateA) || rows == 48 || WideGrid)) ? 256 :
@@ -818,8 +832,8 @@ void mega_moe_fp8_kernel_decode_tail32(
     __shared__ uint64_t ready_group;
     __shared__ uint32_t overlap_ticket;
     __shared__ uint32_t next_g1;
-    constexpr bool queue_g1 = Interleaved || (overlap && kNumTopk == 6 &&
-        kNumExpertsPerRank == 52 && kNumRanks == 8);
+    constexpr bool queue_g1 = !stream && (Interleaved || (overlap && kNumTopk == 6 &&
+        kNumExpertsPerRank == 52 && kNumRanks == 8));
     // The combine loop handles 8 BF16 values per lane per int4 chunk.  Step5
     // hidden=4096 gave 8 chunks; V4.1 hidden=5120 needs 10.
     constexpr uint32_t combine_chunks = hidden / (8 * kWarpSize);
@@ -866,8 +880,15 @@ void mega_moe_fp8_kernel_decode_tail32(
                                               align_u64(static_cast<uint64_t>(ranks) * sizeof(int64_t), 16));
     phase_profile_stamp(profile, 0);
     if constexpr (Direct) {
-        if (block == 0)
+        if constexpr (stream) {
+            if (block < ranks && threadIdx.x == 0) {
+                const uint32_t peer = (block + rank_idx) % ranks;
+                __hip_atomic_store(signal_buffers[peer] + ranks + rank_idx, num_tokens + 1,
+                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        } else if (block == 0) {
             phase_publish_count(signal_buffers, rank_idx, ranks, num_tokens);
+        }
         if (threadIdx.x < ranks) {
             const auto* peer = get_peer_buffer_ptrs(sym_buffer)[threadIdx.x];
             peer_delta[threadIdx.x] = reinterpret_cast<intptr_t>(peer) -
@@ -1083,6 +1104,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     phase_profile_stamp(profile, 2);
 
     const uint64_t g1_begin = phase_profile_clock(profile);
+    uint32_t group_count = 0;
     {
         auto g1_fold = decode_expert_tile_fold<kExpertsPerLane>(
             experts_per_rank, rows, 2 * intermediate / g1_columns, lane,
@@ -1097,10 +1119,31 @@ void mega_moe_fp8_kernel_decode_tail32(
             }
         }
         const uint32_t total = g1_fold.total_tiles;
-        auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
+        group_count = total / g1_tiles_per_group;
+        auto quantize = [&](const PhaseGemmTile& tile, uint32_t slot) {
+            decode_pair32::quantize_decode_l1_rows<
+                intermediate, Waves * kWarpSize / kQuantLanes, 3, kSfStride, kQuantLanes, kIsInt8>(
+                slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
+                slices.l2_token_buffer.get_data_buffer<uint8_t>(tile.pool_row),
+                slices.decode_l2_sf_buffer.get_data_buffer<float>(tile.pool_row), tile.valid_rows);
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                if constexpr (!stream)
+                    slot = __hip_atomic_fetch_add(workspace.get_l1_tile_cursor_ptr(), 1u,
+                                                 __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                // Valid rows are nonzero, so zero remains the empty marker.
+                const uint64_t descriptor = (static_cast<uint64_t>(tile.expert) << 40) |
+                    (static_cast<uint64_t>(tile.valid_rows) << 32) | tile.pool_row;
+                __hip_atomic_store(workspace.get_l2_arrival_mask_ptr(slot), descriptor,
+                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        };
+        auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column, uint32_t index) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA, kNumExpertsPerRank>(
+                                false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved,
+                                PrivateA, kNumExpertsPerRank, Grouped, stream>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
                     l1_weights + static_cast<uint64_t>(Interleaved ? 0u : tile.expert) * (2 * intermediate * hidden / 4 * (Compact ? 3 : 4)),
@@ -1110,7 +1153,18 @@ void mega_moe_fp8_kernel_decode_tail32(
                     nullptr, activation_clamp, fast_math, tile.expert, experts_per_rank);
             // Narrow tiles exchange gate/up through LDS. Wide tiles pair
             // gate and up inside each wave's registers.
-            if constexpr (overlap) {
+            if constexpr (stream) {
+                // Static tiles have a single producer per residue class.
+                // A release covers all its earlier columns. Always notify
+                // on its final iteration, including an incomplete grid.
+                const bool notify = (index / kBlocks + 1) % 2 == 0 || index + kBlocks >= total;
+                if (notify) __threadfence();
+                decode_pair32::wait_activation();
+                decode_pair32::tile_barrier();
+                if (notify && threadIdx.x == 0)
+                    __hip_atomic_store(workspace.get_l1_arrival_count_ptr(block), index + 1,
+                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            } else if constexpr (overlap) {
                 // Publish every wave's BF16 writes before counting this tile.
                 __threadfence();
                 __syncthreads();
@@ -1125,25 +1179,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                     overlap_ticket = prior + 1;
                 }
                 __syncthreads();
-                if (overlap_ticket == g1_tiles_per_group) {
-                    decode_pair32::quantize_decode_l1_rows<
-                        intermediate, Waves * kWarpSize / kQuantLanes, 3, kSfStride, kQuantLanes, kIsInt8>(
-                        slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
-                        slices.l2_token_buffer.get_data_buffer<uint8_t>(tile.pool_row),
-                        slices.decode_l2_sf_buffer.get_data_buffer<float>(tile.pool_row), tile.valid_rows);
-                    __threadfence();
-                    __syncthreads();
-                    if (threadIdx.x == 0) {
-                        // The reservation order determines the G2 group order.
-                        // Valid rows are nonzero, so zero remains the empty marker.
-                        const uint32_t slot = __hip_atomic_fetch_add(workspace.get_l1_tile_cursor_ptr(), 1u,
-                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                        const uint64_t descriptor = (static_cast<uint64_t>(tile.expert) << 40) |
-                            (static_cast<uint64_t>(tile.valid_rows) << 32) | tile.pool_row;
-                        __hip_atomic_store(workspace.get_l2_arrival_mask_ptr(slot), descriptor,
-                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-                    }
-                }
+                if (overlap_ticket == g1_tiles_per_group) quantize(tile, 0);
                 __syncthreads();
             } else if constexpr (columns < 2 * Waves * 32) {
                 __syncthreads();
@@ -1152,11 +1188,30 @@ void mega_moe_fp8_kernel_decode_tail32(
         const uint32_t remaining = total % kBlocks;
         const uint32_t wide_tasks = kSchedule == DecodeG1Schedule::WideWithNarrowTail && remaining <= kBlocks / 2
             ? total - remaining : total;
-        for (uint32_t index = block; index < wide_tasks;
-             index = queue_g1 ? next_g1 : index + kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+        uint32_t index = block;
+        for (; index < wide_tasks; index = queue_g1 ? next_g1 : index + kBlocks) {
+            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane, stream ? g1_tiles_per_group : 0>(
                 index, g1_fold, experts_per_rank, g1_columns, rows);
-            run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
+            run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column, index);
+        }
+        if constexpr (stream) {
+            // CTAs without a final G1 tile can start quantizing the first
+            // groups immediately. One lane waits for each of their columns.
+            for (uint32_t i = 0; i < group_count; i += kBlocks) {
+                const uint32_t slot = i + index - total;
+                if (slot >= group_count) break;
+                const uint32_t first = slot * g1_tiles_per_group;
+                const auto tile = phase_gemm_tile<kExpertsPerLane, g1_tiles_per_group>(
+                    first, g1_fold, experts_per_rank, g1_columns, rows);
+                if (threadIdx.x < g1_tiles_per_group) {
+                    const uint32_t id = first + threadIdx.x;
+                    const auto* progress = workspace.get_l1_arrival_count_ptr(id % kBlocks);
+                    while (__hip_atomic_load(progress, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) <= id)
+                        __builtin_amdgcn_s_sleep(1);
+                }
+                __syncthreads();
+                quantize(tile, slot);
+            }
         }
         if constexpr (kSchedule == DecodeG1Schedule::WideWithNarrowTail) {
             if (block < 2 * (total - wide_tasks)) {
@@ -1164,7 +1219,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                     wide_tasks + block / 2, g1_fold, experts_per_rank, g1_columns, rows);
                 constexpr uint32_t tail_columns = g1_columns / 2;
                 run_tile(std::integral_constant<uint32_t, tail_columns>{}, gemm_tile,
-                         gemm_tile.column + block % 2 * tail_columns);
+                         gemm_tile.column + block % 2 * tail_columns, index);
             }
         }
     }
@@ -1217,15 +1272,65 @@ void mega_moe_fp8_kernel_decode_tail32(
             [&](uint32_t e) {
                 return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
             });
-        const uint32_t total = g2_fold.total_tiles;
+        const uint32_t total = stream ? group_count * g2_tiles_per_group : g2_fold.total_tiles;
         const uint32_t remainder = total % kBlocks;
         const uint32_t split_tiles = !Interleaved && overlap && remainder <= kBlocks / 2 ? remainder : 0u;
         const uint32_t split_start = total - split_tiles;
         const uint32_t ticket_count = total + split_tiles;
         uint64_t compute_ticks = 0, scatter_ticks = 0;
-        for (uint32_t index = block; ; index += kBlocks) {
+        // The first wave caches up to 64 ready descriptors. A zero or a
+        // group beyond that wave always takes the acquire-and-wait path.
+        __shared__ uint32_t job[2];
+        __shared__ uint64_t next_group[2];
+        uint64_t cached_group = 0;
+        auto request = [&](uint32_t slot) {
+            if (wave != 0) return;
+            uint32_t ticket = 0;
+            if (lane == 0) {
+                ticket = __hip_atomic_fetch_add(workspace.get_l2_tile_cursor_ptr(), 1u,
+                                                __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                job[slot] = ticket;
+            }
+            ticket = __builtin_amdgcn_readfirstlane(ticket);
+            if (ticket < ticket_count) {
+                const uint32_t group = ticket / g2_tiles_per_group;
+                uint64_t desc = __shfl(cached_group, group % kWarpSize);
+                if (lane == 0) {
+                    if (group >= kWarpSize || !desc) {
+                        const auto* ptr = workspace.get_l2_arrival_mask_ptr(group);
+                        do {
+                            desc = __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                            if (!desc) __builtin_amdgcn_s_sleep(1);
+                        } while (!desc);
+                    }
+                    next_group[slot] = desc;
+                }
+            }
+        };
+        if constexpr (stream) {
+            if (wave == 0 && lane < group_count)
+                cached_group = __hip_atomic_load(workspace.get_l2_arrival_mask_ptr(lane),
+                                                 __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+            request(0);
+        }
+        uint32_t slot = 0;
+        for (uint32_t index = block; ; index += kBlocks, slot ^= 1) {
             PhaseGemmTile gemm_tile;
-            if constexpr (overlap) {
+            if constexpr (stream) {
+                // Wait only for LDS. Peer writes drain at the system
+                // fence before rank completion, not on each tile.
+                decode_pair32::wait_activation();
+                decode_pair32::tile_barrier();
+                index = job[slot];
+                if (index >= ticket_count) break;
+                const uint64_t descriptor = next_group[slot];
+                gemm_tile = {
+                    static_cast<uint32_t>(descriptor >> 40),
+                    static_cast<uint32_t>(descriptor),
+                    static_cast<uint32_t>((descriptor >> 32) & 0xffu),
+                    index % g2_tiles_per_group * g2_columns,
+                };
+            } else if constexpr (overlap) {
                 if (threadIdx.x == 0) {
                     overlap_ticket = __hip_atomic_fetch_add(workspace.get_l2_tile_cursor_ptr(), 1u,
                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -1273,12 +1378,14 @@ void mega_moe_fp8_kernel_decode_tail32(
                         scatter = reinterpret_cast<int4*>(scatter_rows[gemm_tile.pool_row + first_row]);
                 }
                 decode_pair32::tile<hidden, intermediate, columns, false, false, math_waves,
-                                    false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved, PrivateA, kNumExpertsPerRank>(
+                                    false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved,
+                                    PrivateA, kNumExpertsPerRank, Grouped, stream>(
                     reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
                     slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
                     l2_weights + static_cast<uint64_t>(Interleaved ? 0u : gemm_tile.expert) * (hidden * intermediate / 4 * (Compact ? 3 : 4)),
                     l2_scales + gemm_tile.expert * hidden, gemm_tile.column, gemm_tile.valid_rows,
                     scratch, nullptr, nullptr, activation_clamp, fast_math, gemm_tile.expert, experts_per_rank);
+                if constexpr (stream) request(slot ^ 1);
                 __syncthreads();
                 const uint64_t scatter_begin = phase_profile_clock(profile);
                 compute_ticks += scatter_begin - compute_begin;
@@ -1289,11 +1396,12 @@ void mega_moe_fp8_kernel_decode_tail32(
                             slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
                             metadata.rank_idx));
                     }
-                    const auto* input = reinterpret_cast<const int4*>(scratch + row * columns);
+                    constexpr int scatter_base = stream ? decode_pair32::kGroupedActivationBytes / 2 : 0;
+                    const auto* input = reinterpret_cast<const int4*>(scratch + scatter_base + row * columns);
                     if (writer_lane < row_lanes)
                         scatter[gemm_tile.column / 8 + writer_lane] = input[writer_lane];
                 }
-                __syncthreads();
+                if constexpr (!stream) __syncthreads();
                 scatter_ticks += phase_profile_clock(profile) - scatter_begin;
             };
             if constexpr (overlap && !Interleaved) {
@@ -1314,11 +1422,17 @@ void mega_moe_fp8_kernel_decode_tail32(
     // Read local route validity before the rank barrier. Only payload reads
     // depend on remote completion, and invalid slots must never reach an FMA.
     uint32_t route_mask = 0;
+    float score = 0;
     if constexpr (Direct && !Compact) {
         static_assert(kBlocks * Waves >= 32 * combine_chunks);
         const uint32_t job = block * Waves + wave;
         if (job < static_cast<uint32_t>(num_tokens) * combine_chunks) {
             const auto* ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(job / combine_chunks);
+            if constexpr (stream) {
+                if (lane < topk)
+                    score = __builtin_nontemporal_load(
+                        slices.input_topk_weights_buffer.get_data_buffer<float>(job / combine_chunks) + lane);
+            }
             route_mask = __ballot(lane < topk && ids[lane] >= 0);
         }
     }
@@ -1382,7 +1496,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             #pragma unroll
             for (uint32_t k = 0; k < topk; ++k) {
                 const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
-                const float weight = is_valid ? weights[k] : 0.0f;
+                const float weight = is_valid ? (stream ? __shfl(score, k) : weights[k]) : 0.0f;
                 const auto* row = is_valid
                     ? reinterpret_cast<const int4*>(
                           slices.combine_token_buffer.get_data_buffer(token, k))
@@ -1423,6 +1537,32 @@ inline auto select_small_decode(bool compact, bool private_a)
     return mega_moe_fp8_kernel_decode_tail32<
         TopK, 5120, 2304, Experts, 8, blocks, 16, schedule,
         true, true, false, true, true, Capacity>;
+}
+
+
+// The storage transformation is independent of the source bit width.
+// Both contracts use this kernel after the load-time checks pass.
+template <uint32_t TopK, uint32_t Experts, uint32_t CUs, uint32_t BM,
+          DecodeG1Schedule Schedule, bool Packed, bool Fused>
+inline auto select_grouped_decode(bool direct, int capacity)
+    -> decltype(&mega_moe_fp8_kernel_decode_tail32<TopK, 5120, 2304, Experts, 8, 3 * CUs, 16>) {
+    if constexpr (BM == 16 && Packed) {
+        if (direct) {
+            constexpr auto grid = decode_pair32::grouped_grid(CUs);
+            return capacity == 32
+                ? mega_moe_fp8_kernel_decode_tail32<
+                    TopK, 5120, 2304, Experts, 8, grid.blocks, BM, Schedule, Packed, Fused,
+                    false, false, true, 32, false, CUs, true, true>
+                : mega_moe_fp8_kernel_decode_tail32<
+                    TopK, 5120, 2304, Experts, 8, grid.blocks, BM, Schedule, Packed, Fused,
+                    false, false, true, 4096, false, CUs, true, true>;
+        }
+    }
+    constexpr uint32_t blocks = (BM == 48 ? kDecodeBM48CTAsPerCU : 3u) * CUs;
+    constexpr uint32_t ranks = Experts == 0 ? 0 : 8;
+    return mega_moe_fp8_kernel_decode_tail32<
+        TopK, 5120, 2304, Experts, ranks, blocks, BM, Schedule, Packed, Fused,
+        false, false, true, 0, false, CUs, false, true>;
 }
 
 } // namespace deep_gemm::mega::hcu::tail32
