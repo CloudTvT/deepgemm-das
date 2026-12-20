@@ -1751,6 +1751,15 @@ static void fp8_mega_moe_launch(
             if constexpr (kSameLane && (WIDE_TILES) == 0 && (GROUP) == 0 && \
                           unified_ht_row_scale_geometry(BM, 64, HIDDEN, IH, L1_BN, NMATH, NTW, BN, L2W)) { \
                 if (fast_math) { \
+                    if constexpr ((NUM_SMS) == 64 && (NDISP_SMS) == 4 && (BM) == 128 && \
+                                  (HIDDEN) == 5120 && (IH) == 2304 && ((TOPK) == 6 || (TOPK) == 3) && \
+                                  (EPR) == 0 && (NR) == 0 && !DG_MEGA_KRING) { \
+                        if (num_ranks == 8) { \
+                            LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                IS_INT8, 0, 8, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, kSameLane, true); \
+                            break; \
+                        } \
+                    } \
                     LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
                         IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, kSameLane, true); \
                     break; \
