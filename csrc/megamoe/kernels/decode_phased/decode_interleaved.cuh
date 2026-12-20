@@ -39,7 +39,7 @@ constexpr RawGrid small_raw_grid(uint32_t topk, uint32_t cus) {
 // planes. Group 256 panels by K stage, then store each plane separately.
 // Every offset below counts 16-byte vectors. The packer, compact encoder
 // and both GEMMs use exactly the same permutation.
-template <int N, bool Compact>
+template <int N, bool Compact, int StaticExperts = 0>
 struct InterleavedLayout {
     static_assert(N == 4608 || N == 5120);
     static constexpr int panels = N / 32;
@@ -60,7 +60,7 @@ struct InterleavedLayout {
         constexpr int packets = panels * stages;
         constexpr int narrow = packets & -packets;
         static_assert(narrow >= 16 && narrow <= full_width);
-        return experts * packets % full_width == 0 ? full_width : narrow;
+        return (StaticExperts ? StaticExperts : experts) * packets % full_width == 0 ? full_width : narrow;
     }
 
     __device__ static int first(int experts, int expert, int stage, int panel) {
@@ -90,5 +90,71 @@ struct InterleavedLayout {
         return plane * plane_width(experts) * 64;
     }
 };
+
+// Lossless variable storage. A packet holds 64 lanes x four fragments
+// of 16 FP8 bytes. A fragment needs eight signed index bytes and one
+// 4-bit table selector. Both GEMMs read the same representation.
+template <int N>
+struct GroupedFP8 {
+    static_assert(N == 4608 || N == 5120);
+    static constexpr int panels = N / 32;
+    static constexpr int stages = (N == 4608 ? 5120 : 2304) / 128;
+    static constexpr int slab = 512;
+    static constexpr int codes_per_stage = 2 * 64;  // 16-byte vectors
+    static constexpr int bytes_per_stage = 2048 + 128;
+    // Each descriptor window has its own selectors after its indices.
+    static constexpr int window = InterleavedLayout<N, false>::window;
+    static constexpr int bytes_per_expert = panels * stages * bytes_per_stage;
+    static_assert(int64_t(window) * bytes_per_expert <= INT32_MAX);
+    static_assert(bytes_per_expert == N * stages * 128 / 32 * 17);
+    static_assert(stages % 8 == 0 || stages % 8 == 2);
+
+    // Magnitudes of the two source grids at successive powers of two.
+    // Only an exact match can select an entry. In particular, byte 130
+    // in the unshifted second grid can never match a 7-bit magnitude.
+    __host__ __device__ static constexpr uint64_t table(int id) {
+        const uint64_t base = (id & 1) ? 0x827e7a76726e6600ull : 0x7e7976716e696100ull;
+        return base - (id / 2) * 0x0808080808080800ull;
+    }
+
+    __host__ __device__ static constexpr int width(int experts, int col) {
+        const int left = experts * panels - (col & -slab);
+        return left < slab ? left : slab;
+    }
+
+    // Four planes cover two K128 stages. Interleave 128-byte lines
+    // from eight waves and rotate the planes by lane group. Every
+    // possible tail is a multiple of eight panels. No dummy experts.
+    __host__ __device__ static constexpr int stripe(int col, int lane, int plane, int count) {
+        const int row = col % slab;
+        const int f = (plane + lane / 16) % 4;
+        const int line = (row % 8) * 8 + (lane / 8) * 64 + lane % 8;
+        if (count != slab)
+            return (row & -8) * 64 + line + f * count * 64;
+        const int page = row / 8 % 4;
+        return line + (row / 32) * 1024 + (page / 2) * 512 +
+               (page % 2) * 16384 + f * 32768;
+    }
+
+    __host__ __device__ static constexpr int first(int col, int lane, int plane, int count) {
+        return (col & -slab) * stages * codes_per_stage + stripe(col, lane, plane, count);
+    }
+
+    // Table selectors follow the codes. Full groups pack eight stages
+    // per lane into one vector. G2 ends in two stages (one dword).
+    __host__ __device__ static constexpr int selector_base(int experts) {
+        return experts * panels * stages * codes_per_stage * 16;
+    }
+
+    __host__ __device__ static constexpr int selector_page(int experts) {
+        return experts * panels * 64 * 16;
+    }
+};
+
+constexpr int kGroupedActivationBytes = 4 * 16 * 128;
+constexpr int kGroupedScratchBytes = kGroupedActivationBytes + 16 * 256 * 2;
+constexpr RawGrid grouped_grid(uint32_t cus) {
+    return {2 * cus, 8};
+}
 
 } // namespace deep_gemm::mega::hcu::decode_pair32
