@@ -421,7 +421,9 @@ N 为激活前 GEMM 宽度。gated 类型按前 N/2 列 gate、后 N/2 列 up �
 
 mode `1001` 使用 BM128，返回 `(128, ceil_div(N,256))`；mode `1002` 使用 BM32，返回 `(64, 2*ceil_div(N,256))`。signal 必须在最终激活结果写回后通知。BM32 的 64 行通知和尾批补齐规则与 pair32_v2 一致，且保留最多 64 experts、K>0 的限制。N 必须为 256 的倍数，K 必须为 128 的倍数。
 
-省略 `config['MODE']` 时复用 `hipc_pair32_v2` 的选型表，以激活前 N 查询；该选型表并未单独为融合激活调优。C++ host 按激活类型分发到模板实例，GPU GEMM 主循环中没有运行时激活类型分支。
+INT8、W4A8 的 `act_fused` 和 `act_quant_fused` 也支持显式 `config={"MODE": 1001}` 选择 BM128，默认仍为 BM32（1002）。BM128 的 signal 形状为 `[E, ceil_div(M,128)]`，每个有效 M128 批次的终值为 `ceil_div(N,256)`。BM128 使用 32 KiB LDS：A 双缓冲结束后复用为 scale，scale 读入寄存器并经过 barrier 后再复用为 BF16 up 暂存。INT8 权重使用 pair32 打包；W4A8 使用 HIPC 打包，`b_scale` 仍需除以 16。
+
+FP8 省略 `config['MODE']` 时复用 `hipc_pair32_v2` 的选型表，以激活前 N 查询；该选型表并未单独为融合激活调优。C++ host 按激活类型分发到模板实例，GPU GEMM 主循环中没有运行时激活类型分支。
 
 ### overlap特性
 
@@ -534,6 +536,81 @@ def tf32_hc_prenorm_gemm(
     num_splits 不为 None 时，测试中使用分片输出后再 sum(0) 得到最终结果。
     """
 ```
+
+### mHC（Mega-MHC）
+
+来源：`op_test/ci_test/test_mega_mhc.py`
+
+Mega-MHC 支持 `gfx936` / `gfx938`。`T=0` 不发射 kernel。`fn` 是必需的 FP32 投影权重。
+`fn_packed` 只是可选的预打包加速，不替代 `fn` 的接口契约校验。
+
+#### `mega_mhc`
+
+```python
+def mega_mhc(
+    x: torch.Tensor,                        # [T, H] bf16
+    residual: torch.Tensor,                 # [T, 4, H] bf16
+    shifted_prev_mix,                       # [T, 4, 1] fp32 或 None
+    post_mix: torch.Tensor,                 # [T, 4, 1] fp32
+    comb_res_mix: torch.Tensor,             # [T, 4, 4] fp32
+    fn: torch.Tensor,                       # [24, 4H] fp32，必需
+    mix_scales: torch.Tensor,               # [3] fp32
+    mix_bases: torch.Tensor,                # [24] fp32
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,           # [H] bf16
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    new_residual: torch.Tensor,             # [T, 4, H] bf16 输出
+    new_prev_mix,                           # [T, 4, 1] fp32 输出或 None
+    new_post_mix: torch.Tensor,             # [T, 4, 1] fp32 输出
+    new_comb_res_mix: torch.Tensor,         # [T, 4, 4] fp32 输出
+    y_bf16=None,                            # [T, H] bf16 输出或 None
+    y_fp8=None,                             # [T, H] e4m3fn 输出或 None
+    y_gemm_sf=None,                         # [T, H/128] int32，列主序
+    y_routed_sf=None,                       # [T, H/128] int32，行主序
+    y_shared_sf=None,                       # [T, H/128] int32，共享布局
+    shared_sf_block_m: int = 0,
+    fn_packed=None,                         # mega_mhc_prepare_fn 的返回值
+) -> None:
+```
+
+- 所有输出由调用方预分配，函数返回 `None`。
+- `shifted_prev_mix` 与 `new_prev_mix` 必须成对提供或同为 `None`。
+- `y_bf16` / `y_fp8` 至少提供一个。`y_fp8` 必须同时给出对应的缩放因子。
+- `H` 必须是 32 的倍数且落在 `[32, 32768]`。FP8 输出要求 `H % 256 == 0`。FP8 的 SF 布局约束沿用现有接口。
+- 传入 `fn_packed` 后不再发射打包 kernel，直接使用该缓冲的数据地址。
+
+两种调用方式：
+
+```python
+import deepgemm
+
+# 1) 每次调用在内部打包 Fn。
+deepgemm.mega_mhc(..., fn=fn)
+
+# 2) 同一批权重只 prepare 一次，之后多次复用。
+packed = deepgemm.mega_mhc_prepare_fn(fn)
+deepgemm.mega_mhc(..., fn=fn, fn_packed=packed)
+deepgemm.mega_mhc(..., fn=fn, fn_packed=packed)
+```
+
+#### `mega_mhc_prepare_fn`
+
+```python
+def mega_mhc_prepare_fn(fn: torch.Tensor) -> torch.Tensor:
+    """把 [24, 4H] 的连续 FP32 Fn 打包为形状 (H/32, 4, 3, 64, 2, 4) 的 BF16 缓冲。"""
+```
+
+- 返回与 `fn` 同设备、连续、BF16 的 tensor，总元素数为 `192H`。内部布局是私有约定，调用方应将其视为不透明缓冲。
+- `H` 必须是 32 的倍数且落在 `[32, 32768]`。非法 H 在分配和 kernel 发射之前拒绝。
+- 只在该批权重值、设备或打包格式变化后重新 prepare。跨 stream 使用时由调用方维护依赖与生命周期。
+- 旧版 flat buffer、形状或 dtype 不匹配、非连续、跨设备的 `fn_packed` 都会被拒绝。诊断会提示重新调用 `mega_mhc_prepare_fn`。不要用 `view` / `reshape` 把旧数据解释成新格式。
+- `fn` 可以是基址非 16 B 对齐的连续 offset view。打包按标量读取回退，结果与对齐输入一致。
 
 ## 兼容说明
 
@@ -825,7 +902,7 @@ python3 -m pytest -q op_test/test_mqa_logits.py
 `m_grouped_fp8_gemm_nt_masked_act_quant_fused`、
 `m_grouped_int8_gemm_nt_masked_act_quant_fused`。第一个 kernel 执行现有
 GEMM + activation 并写入 BF16 workspace；第二个 kernel 在同一 stream
-对有效行按连续 128 列分组动态量化。GEMM 中间结果及 activation 输出沿用
+对有效行按 token（整行全部 D 列）动态量化。GEMM 中间结果及 activation 输出沿用
 `act_fused` 的 BF16 舍入规则，权重打包和输入 scale 约定也保持一致。
 
 ```python
@@ -839,11 +916,11 @@ batch_m, threshold = deepgemm.m_grouped_fp8_gemm_nt_masked_act_quant_fused(
 ```
 
 - `q` 为连续 `[E,M,D]`：FP8/W4A8 算子输出 `torch.float8_e4m3fn`，INT8 算子输出 `torch.int8`。
-- `q_scale` 为连续 FP32 `[E,M,ceil(D/128)]`，反量化为 `q * q_scale`。
-- 每组 scale 为 `max(absmax, 1e-4) / qmax`，FP8 的 qmax 为 448，INT8 为 127；INT8 使用最近偶数舍入。
+- `q_scale` 为连续 FP32 `[E,M,1]`，反量化为 `q * q_scale`。
+- 每个 token 的 scale 为 `max(absmax, 1e-4) / qmax`，FP8 的 qmax 为 448，INT8 为 127；INT8 使用最近偶数舍入。
 - `bf16_workspace` 为连续 BF16 `[E,M,D]`，与输出位于同一设备。仅有效行被写入，mask 外的 workspace、q、q_scale 保持原值。
 - 支持原有八种 activation 及其参数。门控激活的 GEMM 输出列数为 `2D`。
-- FP8 支持 MODE 1001/1002；INT8、W4A8 支持 MODE 1002。架构范围沿用对应 `act_fused`。
+- FP8、INT8、W4A8 均支持 MODE 1001（BM128）和 MODE 1002（BM32）。架构范围沿用对应 `act_fused`。
 - 首版不支持 overlap：`enable_overlap` 必须为 False，`signal` 必须为 None；返回值是 GEMM 调度信息，不表示可用于量化输出的 overlap 通知。
 
 源码入口统一为 `m_grouped_{fp8,int8,w4a8}_gemm_nt_masked_fused.cu`，

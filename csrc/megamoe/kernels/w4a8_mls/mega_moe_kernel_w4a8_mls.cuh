@@ -216,8 +216,9 @@ __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
                     const int col = it * 512 + lane_id * 8;
                     if (col < ih) {
                         const uint64_t addr = base + uint64_t(col) * 2ull;
-                        asm volatile("global_load_dwordx4 %0, %1, off glc\n"
-                                     : "+v"(dst[it]) : "v"(addr) : "memory");
+                        // Wait inside the asm so register copies and address reuse cannot race the load.
+                        asm volatile("global_load_dwordx4 %0, %1, off glc\n\ts_waitcnt vmcnt(0)\n"
+                                     : "=&v"(dst[it]) : "v"(addr) : "memory");
                     }
                 }
             };
