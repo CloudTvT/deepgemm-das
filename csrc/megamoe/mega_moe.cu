@@ -1222,14 +1222,18 @@ static void fp8_mega_moe_launch(
     const bool small_raw = direct_decode && (!palette_l1 || grouped);
     const bool packet_dispatch = hidden == 5120 && intermediate_hidden == 2304 &&
         decode_pair32::packet_dispatch(num_topk, num_experts_per_rank, num_ranks, num_max_tokens_per_rank);
-    const bool packet_grid = !decode_bm_env && striped && packet_dispatch &&
+    // With a 4096-token buffer, this grid reads peer input directly and
+    // shares the count slots with the smaller phased grids.
+    const bool large_decode_pull = num_max_tokens_per_rank == 4096 && num_tokens <= 256 &&
+        decode_pair32::direct_topology(num_topk, num_experts_per_rank, num_ranks);
+    const bool large_decode_grid = !decode_bm_env && striped && (packet_dispatch || large_decode_pull) &&
         decode_pair32::packet_grid_eligible(num_topk, num_sms, decode_bm, packed_decode);
-    const auto raw_grid = grouped ? decode_pair32::grouped_grid(num_sms, packet_grid)
+    const auto raw_grid = grouped ? decode_pair32::grouped_grid(num_sms, large_decode_grid)
                                   : decode_pair32::small_raw_grid(num_topk, num_sms);
-    const int decode_columns = interleaved && (decode_bm < 48 || packet_grid) ? 128 : 256;
-    const int decode_waves = decode_bm == 48 && !packet_grid ? 8 : 4;
+    const int decode_columns = interleaved && (decode_bm < 48 || large_decode_grid) ? 128 : 256;
+    const int decode_waves = decode_bm == 48 && !large_decode_grid ? 8 : 4;
     const size_t smem_bytes_decode = direct_decode && grouped ? decode_pair32::kGroupedScratchBytes :
-        packet_grid ? decode_pair32::kPacketScratchBytes :
+        large_decode_grid ? decode_pair32::kPacketScratchBytes :
         static_cast<size_t>(decode_bm) * (decode_private_a ? 512 : 256) * sizeof(hip_bfloat16);
     // Advisory capacity bound only: the buffer tail and the pair32 weights are
     // already sized/packed from the same env/capacity+shape decision, so
@@ -1683,17 +1687,17 @@ static void fp8_mega_moe_launch(
         ? cfg_log
         : (std::getenv("DG_MEGA_CFG_VERBOSE") ? stderr : nullptr);
     if (cfg_out) {
-        if (use_decode_phased && packet_grid) cfg_bm = decode_pair32::kPacketRows;
+        if (use_decode_phased && large_decode_grid) cfg_bm = decode_pair32::kPacketRows;
         const bool wide = small_raw && raw_grid.waves == 8;
         if (wide) {
             cfg_bn = 256;
             cfg_math = 8;
             cfg_lb = 512;
         }
-        const bool wide_g1 = wide || (interleaved && palette_l1 && !grouped && !decode_private_a) ||
+        const bool wide_g1 = large_decode_grid || wide || (interleaved && palette_l1 && !grouped && !decode_private_a) ||
                              (decode_bm == 48 && (interleaved || palette_l1));
         const int g1_bn = wide_g1 ? 256 : 128;
-        const int decode_grid = small_raw || packet_grid ? raw_grid.blocks :
+        const int decode_grid = small_raw || large_decode_grid ? raw_grid.blocks :
             num_sms * (decode_bm == 48 ? kDecodeBM48CTAsPerCU : 3);
         fprintf(cfg_out,
                 "[cfg] rank=%d/%d tokens=%lld max=%lld all=%lld expected=%.1f "
@@ -1702,7 +1706,7 @@ static void fp8_mega_moe_launch(
                 "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
                 "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s "
                 "decode_weight_bits=%d decode_interleaved=%d decode_g1_bn=%d decode_g2_bn=%d "
-                "decode_grid=%d decode_fixed32=%d decode_grouped=%d\n",
+                "decode_grid=%d decode_fixed32=%d decode_grouped=%d decode_bm64_push=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1730,7 +1734,8 @@ static void fp8_mega_moe_launch(
                 use_decode_phased ? (palette_l1 ? 6 : 8) : 0, static_cast<int>(interleaved),
                 use_decode_phased ? g1_bn : 0, use_decode_phased ? cfg_bn : 0,
                 use_decode_phased ? decode_grid : 0, static_cast<int>(direct_decode),
-                static_cast<int>(grouped));
+                static_cast<int>(grouped),
+                static_cast<int>(use_decode_phased && large_decode_grid && packet_dispatch));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -2140,13 +2145,13 @@ static void fp8_mega_moe_launch(
                 if (interleaved) { \
                     constexpr bool eplb = decode_pair32::eplb_topology(TOPK_, EPR_, NR_); \
                     constexpr auto epr = eplb ? (EPR_) : 0; \
-                    if (small_raw || packet_grid) { \
+                    if (small_raw || large_decode_grid) { \
                         launch_blocks = raw_grid.blocks; \
                         decode_threads = raw_grid.waves * kWarpSize; \
                     } \
                     if (grouped) { \
                         decode_kernel = tail32::select_grouped_decode<TOPK_, epr, NUM_SMS, BM_, SCHED_, PACKED_, FUSED_>( \
-                            direct_decode, num_max_tokens_per_rank, striped, packet_grid); \
+                            direct_decode, num_max_tokens_per_rank, striped, large_decode_grid); \
                     } else { \
                         constexpr auto nr = eplb ? (NR_) : 0; \
                         decode_kernel = palette_l1 \

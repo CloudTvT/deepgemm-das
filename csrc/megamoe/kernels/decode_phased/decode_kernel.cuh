@@ -856,10 +856,13 @@ void mega_moe_fp8_kernel_decode_tail32(
     int num_tokens, int num_max_tokens_per_rank,
     float activation_clamp, bool fast_math, uint64_t* profile) {
 #if defined(__gfx938__)
-    constexpr bool Direct = StaticCapacity != 0;
+    constexpr bool LargeGrid = kBlockM == decode_pair32::kPacketRows;
+    constexpr bool Direct = StaticCapacity != 0 && !LargeGrid;
+    constexpr bool PushRows = LargeGrid && StaticCapacity == 0;
+    constexpr bool PullCounts = StaticCapacity != 0;
     static_assert(!Direct || (Interleaved && kBlockM == 16 && kNumRanks == 8 && kPackScatterRows));
     static_assert(!WideGrid || (Direct && !Compact));
-    if constexpr (Direct) num_max_tokens_per_rank = StaticCapacity;
+    if constexpr (PullCounts) num_max_tokens_per_rank = StaticCapacity;
     constexpr uint32_t hidden = kHidden;
     constexpr uint32_t intermediate = kIntermediateHidden;
     // Topology: 0 = runtime fallback, mirroring the unified kernel.  The
@@ -871,19 +874,18 @@ void mega_moe_fp8_kernel_decode_tail32(
         ? kNumRanks : static_cast<uint32_t>(num_ranks);
     constexpr uint32_t topk = kNumTopk;
     constexpr uint32_t rows = kBlockM;
-    constexpr bool PacketGrid = rows == decode_pair32::kPacketRows;
     constexpr uint32_t Waves = (rows == 48 || WideGrid) ? 8u : 4u;
-    static_assert(!PacketGrid || (Grouped && Striped && Interleaved && kPackScatterRows && kFuseCompletion &&
+    static_assert(!LargeGrid || (Grouped && Striped && Interleaved && kPackScatterRows && kFuseCompletion &&
                   kNumRanks == 8 && kNumExpertsPerRank <= kWarpSize && topk == 6 &&
                   kBlocks == decode_pair32::kDispatchBlocks && Waves == 4));
     static_assert(decode_pair32::kPacketMaxExpertsPerRank == kWarpSize);
-    static_assert(rows == 16 || rows == 32 || rows == 48 || PacketGrid);
+    static_assert(rows == 16 || rows == 32 || rows == 48 || LargeGrid);
     // Per-lane expert fold (mirrors scheduler.cuh's MegaMoEScheduler): slot s
     // of lane L represents expert s*64+L.  Specialized instances fold to the
     // exact count (1 for every <=64-expert topology shipped today); the
     // generic <0,0> fallback caps at kMaxExpertsPerLane, i.e. up to
     // kMaxExpertsPerRank experts/rank.
-    constexpr uint32_t kExpertsPerLane = (Direct || PacketGrid) ? 1u :
+    constexpr uint32_t kExpertsPerLane = (Direct || LargeGrid) ? 1u :
         (kNumExpertsPerRank != 0)
             ? (kNumExpertsPerRank + kWarpSize - 1) / kWarpSize
             : static_cast<uint32_t>(kMaxExpertsPerLane);
@@ -891,7 +893,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                   "decode specialized instance exceeds kMaxExpertsPerRank");
     // The four-wave packet grid fits each CTA in 12 KiB of dynamic LDS.
     // All CTAs must be resident together for the grid barriers below.
-    constexpr uint32_t CTAsPerCU = PacketGrid ? decode_pair32::kPacketCTAsPerCU :
+    constexpr uint32_t CTAsPerCU = LargeGrid ? decode_pair32::kPacketCTAsPerCU :
                                       (rows == 48 ? kDecodeBM48CTAsPerCU : 3u);
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
@@ -911,7 +913,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         kNumRanks * StaticCapacity * kNumTopk + kNumExpertsPerRank * (kMaxCandidateBlockM - 1));
     static_assert(kBlocks <= 65535 && kBlocks <= workspace_cus * CTAsPerCU);
     static_assert(!PrivateA || (Interleaved && Compact && rows == 16));
-    constexpr uint32_t g1_columns = (Interleaved && ((Compact && !PrivateA) || Waves == 8 || PacketGrid)) ? 256 :
+    constexpr uint32_t g1_columns = (Interleaved && ((Compact && !PrivateA) || Waves == 8 || LargeGrid)) ? 256 :
         (kSchedule == DecodeG1Schedule::Narrow ? 128 : 256);
     constexpr uint32_t g2_columns = (Interleaved && Waves == 4) ? 128 : 256;
     constexpr bool overlap = (Interleaved || rows == 16) && !kIsInt8 && kSchedule == DecodeG1Schedule::Narrow;
@@ -923,7 +925,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     constexpr bool queue_g1 = !stream && (Interleaved || (overlap && kNumTopk == 6 &&
         kNumExpertsPerRank == 52 && kNumRanks == 8));
     // Let the remaining CTAs start G2 as soon as the first group is ready.
-    constexpr uint32_t g1_blocks = PacketGrid ? 4 * workspace_cus : kBlocks;
+    constexpr uint32_t g1_blocks = LargeGrid ? 4 * workspace_cus : kBlocks;
     // The combine loop handles 8 BF16 values per lane per int4 chunk.  Step5
     // hidden=4096 gave 8 chunks; V4.1 hidden=5120 needs 10.
     constexpr uint32_t combine_chunks = hidden / (8 * kWarpSize);
@@ -935,11 +937,11 @@ void mega_moe_fp8_kernel_decode_tail32(
     auto* ipc_workspace = get_workspace_base(sym_buffer, ranks);
     __shared__ __align__(16) uint8_t workspace_storage[sizeof(Workspace)];
     __shared__ __align__(16) uint8_t slices_storage[sizeof(BufferSlices)];
-    constexpr uint32_t peer_slots = PacketGrid ? kNumRanks : kWarpSize;
+    constexpr uint32_t peer_slots = LargeGrid ? kNumRanks : kWarpSize;
     __shared__ uint32_t source_counts[peer_slots];
     __shared__ int64_t peer_delta[peer_slots];
     hip_bfloat16* scratch;
-    if constexpr (PacketGrid) {
+    if constexpr (LargeGrid) {
         // A K128 row is 128 bytes. Keep static LDS below 1 KiB so five
         // 12 KiB tiles fit in 64 KiB after rounding the allocation.
         extern __shared__ __align__(128) uint8_t packet_smem[];
@@ -948,7 +950,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         extern __shared__ __align__(1024) uint8_t smem_buffer[];
         scratch = reinterpret_cast<hip_bfloat16*>(smem_buffer);
     }
-    constexpr bool local_layout = Direct || PacketGrid;
+    constexpr bool local_layout = Direct || LargeGrid;
     alignas(16) uint8_t fixed_workspace[sizeof(Workspace)];
     alignas(16) uint8_t fixed_slices[sizeof(BufferSlices)];
     auto& workspace = *reinterpret_cast<Workspace*>(local_layout ? fixed_workspace : workspace_storage);
@@ -983,7 +985,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         const float* l2_scales;
     };
     __shared__ CombinePointers combine;
-    if constexpr (PacketGrid) {
+    if constexpr (LargeGrid) {
         if (threadIdx.x < 16)
             decode_pair32::grouped_tables()[threadIdx.x] = decode_pair32::GroupedFP8<4608>::table(threadIdx.x);
         if (threadIdx.x == 0) {
@@ -994,9 +996,10 @@ void mega_moe_fp8_kernel_decode_tail32(
             combine.l2_scales = l2_scales;
         }
     }
+    if constexpr (stream && Striped) decode_pair32::init_grouped_table_pairs();
     phase_profile_stamp(profile, 0);
-    if constexpr (Direct) {
-        if constexpr (stream) {
+    if constexpr (PullCounts) {
+        if constexpr (stream || LargeGrid) {
             if (block < ranks && threadIdx.x == 0) {
                 const uint32_t peer = (block + rank_idx) % ranks;
                 __hip_atomic_store(signal_buffers[peer] + ranks + rank_idx, num_tokens + 1,
@@ -1030,7 +1033,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     using Packets = decode_pair32::DispatchPackets;
     Packets packets{};
     __shared__ bool staged;
-    if constexpr (PacketGrid) {
+    if constexpr (PushRows) {
         packets = Packets(slices.combine_token_buffer.get_end_ptr(), num_max_tokens_per_rank);
         const uint32_t dst = (rank_idx + block) % ranks;
         const uint32_t src = (rank_idx + ranks - block % ranks) % ranks;
@@ -1047,7 +1050,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         }
         if (threadIdx.x < ranks) peer_delta[threadIdx.x] = delta(threadIdx.x);
         __syncthreads();
-    } else if constexpr (Direct) {
+    } else if constexpr (PullCounts) {
         // Local allocation and rank completion both zero the ordinal counters.
         // All other initialization is consumed after the routing grid barrier.
         __syncthreads();
@@ -1063,7 +1066,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // Fixed layout does not imply fixed lengths. A wave owns one peer
     // and one residue class of token indices. Stride within that peer until
     // its actual count, even if it has many more tokens than this rank.
-    constexpr bool fixed_peer = Direct || PacketGrid;
+    constexpr bool fixed_peer = Direct || LargeGrid;
     static_assert(!fixed_peer || (kNumRanks == 8 && (kBlocks * Waves) % 8 == 0));
     constexpr uint32_t tokens_per_pass = kBlocks * Waves / 8;
     constexpr bool single_pass = !fixed_peer || (StaticCapacity != 0 && StaticCapacity <= tokens_per_pass);
@@ -1082,7 +1085,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // Each source also publishes its actual length. A rank with a short
     // batch (including zero tokens) contributes no work past that length.
     auto lookup_source = [&](uint32_t index) -> PhaseSourceToken {
-        if constexpr (PacketGrid)
+        if constexpr (LargeGrid)
             return {(rank_idx + ranks - block % ranks) % ranks, block / ranks * Waves + wave};
         if constexpr (fixed_peer) {
             const uint32_t peer = (rank_idx + index % ranks) % ranks;
@@ -1095,7 +1098,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // The pool includes kMaxCandidateBlockM - 1 padding rows per
     // expert. Reserve whole blocks for each expert from that allowance.
     // With fixed placement we can fetch the token in the routing pass.
-    constexpr uint32_t fixed_rows = PacketGrid ? rows : (rows == 16 ? 32 : 96);
+    constexpr uint32_t fixed_rows = LargeGrid ? rows : (rows == 16 ? 32 : 96);
     static_assert(!Interleaved || (fixed_rows < kMaxCandidateBlockM && fixed_rows % rows == 0 && overlap));
     // Decode owns the local metadata area. Its base follows whole 384-row
     // pool blocks. Cache one aligned destination per row for the fixed grid.
@@ -1107,7 +1110,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         Vector values[hidden / (16 * kWarpSize)];
         float scale;
     };
-    const bool pushed = PacketGrid && staged;
+    const bool pushed = PushRows && staged;
     auto packet_index = [&](PhaseSourceToken source) {
         return source.rank * num_max_tokens_per_rank + source.token;
     };
@@ -1123,7 +1126,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         }
         #pragma unroll
         for (uint32_t i = begin; i < end; ++i)
-            input.values[i] = PacketGrid ? data[lane + i * kWarpSize]
+            input.values[i] = PushRows ? data[lane + i * kWarpSize]
                                          : __builtin_nontemporal_load(data + lane + i * kWarpSize);
     };
     auto fan_out = [&](PhaseSourceToken source, uint64_t destination_route, auto resolve, InputRow& input, uint32_t first) {
@@ -1161,8 +1164,8 @@ void mega_moe_fp8_kernel_decode_tail32(
     };
     for (uint32_t index = initial_index; index < total_source_tokens; index += kBlocks * Waves) {
         auto source = lookup_source(index);
-        uint32_t limit = PacketGrid ? source_counts[source.rank] : source.token + 1;
-        if constexpr (Direct) {
+        uint32_t limit = PushRows ? source_counts[source.rank] : source.token + 1;
+        if constexpr (PullCounts) {
             uint32_t actual = 0;
             if (lane == 0) {
                 actual = phase_wait_count(signal_buffers[rank_idx] + ranks + source.rank);
@@ -1201,7 +1204,8 @@ void mega_moe_fp8_kernel_decode_tail32(
     }
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
     phase_profile_stamp(profile, 1);
-    if constexpr (Direct) {
+    if constexpr (PullCounts) {
+        // Every CTA has consumed the count before the slot is cleared.
         if (block == 0 && threadIdx.x < ranks)
             __hip_atomic_store(signal_buffers[rank_idx] + ranks + threadIdx.x, 0,
                                __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -1232,8 +1236,8 @@ void mega_moe_fp8_kernel_decode_tail32(
             });
         for (uint32_t index = initial_index; index < total_source_tokens; index += kBlocks * Waves) {
             auto source = lookup_source(index);
-            const uint32_t limit = PacketGrid ? source_counts[source.rank] :
-                                   Direct ? source_count_cache[source.rank] : source.token + 1;
+            const uint32_t limit = PushRows ? source_counts[source.rank] :
+                                   PullCounts ? source_count_cache[source.rank] : source.token + 1;
             for (; source.token < limit; source.token += tokens_per_pass) {
                 const uint64_t route_base =
                     (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
@@ -1265,7 +1269,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             }
         }
         const uint32_t total = g1_fold.total_tiles;
-        if constexpr (PacketGrid) {
+        if constexpr (LargeGrid) {
             // Put experts with at least three row fragments at the head of the
             // queue. Only the task order changes, never the pool layout.
             static_assert(kExpertsPerLane == 1);
@@ -1278,7 +1282,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         auto quantize = [&](const PhaseGemmTile& tile, uint32_t slot) {
             decode_pair32::quantize_decode_l1_rows<
                 intermediate, Waves * kWarpSize / kQuantLanes, 3, kSfStride, kQuantLanes, kIsInt8,
-                false, false, PacketGrid>(
+                false, false, LargeGrid || stream>(
                 slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
                 slices.l2_token_buffer.get_data_buffer<uint8_t>(tile.pool_row),
                 slices.decode_l2_sf_buffer.get_data_buffer<float>(tile.pool_row), tile.valid_rows);
@@ -1301,7 +1305,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             const auto* scale = slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row);
             const auto* weight_scale = l1_scales + tile.expert * 2 * intermediate;
             auto* output = slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row);
-            if constexpr (PacketGrid) {
+            if constexpr (LargeGrid) {
                 static_assert(columns == 256 && Waves == 4 && rows == 64 && kSfStride == 1);
                 const int live = __builtin_amdgcn_readfirstlane(tile.valid_rows);
                 auto pair = [&](auto height) {
@@ -1361,7 +1365,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             ? total - remaining : total;
         uint32_t index = block < g1_blocks ? block : UINT32_MAX;
         for (; index < wide_tasks; index = queue_g1 ? next_g1 : index + kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane, (stream || PacketGrid) ? g1_tiles_per_group : 0, PacketGrid>(
+            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane, (stream || LargeGrid) ? g1_tiles_per_group : 0, LargeGrid>(
                 index, g1_fold, experts_per_rank, g1_columns, rows);
             run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column, index);
         }
@@ -1394,7 +1398,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             }
         }
     }
-    if constexpr (PacketGrid) {
+    if constexpr (LargeGrid) {
         // Recover uniform scalar addresses only when the G2 grid needs them.
         auto uniform = [](auto* ptr) {
             const auto addr = reinterpret_cast<uintptr_t>(ptr);
@@ -1462,7 +1466,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             });
         // The packet grid uses a dynamic G1 queue. Ready descriptors have the
         // same format as streaming G1, so prefetch the next G2 job as well.
-        constexpr bool pipeline_g2 = stream || PacketGrid;
+        constexpr bool pipeline_g2 = stream || LargeGrid;
         const uint32_t total = pipeline_g2 ? group_count * g2_tiles_per_group : g2_fold.total_tiles;
         const uint32_t remainder = total % kBlocks;
         const uint32_t split_tiles = !Interleaved && overlap && remainder <= kBlocks / 2 ? remainder : 0u;
@@ -1486,7 +1490,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             if (ticket < ticket_count) {
                 const uint32_t group = ticket / g2_tiles_per_group;
                 uint64_t desc;
-                if constexpr (PacketGrid) {
+                if constexpr (LargeGrid) {
                     const uint32_t owner = group % kWarpSize;
                     const uint32_t lo = __builtin_amdgcn_readlane(uint32_t(cached_group), owner);
                     const uint32_t hi = __builtin_amdgcn_readlane(uint32_t(cached_group >> 32), owner);
@@ -1499,7 +1503,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                         const auto* ptr = workspace.get_l2_arrival_mask_ptr(group);
                         do {
                             desc = __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-                            if (!desc) __builtin_amdgcn_s_sleep(PacketGrid ? 64 : 1);
+                            if (!desc) __builtin_amdgcn_s_sleep(LargeGrid ? 64 : 1);
                         } while (!desc);
                     }
                     next_group[slot] = desc;
@@ -1573,7 +1577,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                 // The packet grid stages three rows per writer, 16 apart.
                 // The fourth row fragment bypasses LDS in the epilogue.
                 constexpr uint32_t row_step = Waves * rows_per_wave;
-                constexpr uint32_t staged_rows = PacketGrid ? decode_pair32::kPacketScatterRows : rows;
+                constexpr uint32_t staged_rows = LargeGrid ? decode_pair32::kPacketScatterRows : rows;
                 constexpr uint32_t parts = (staged_rows + row_step - 1) / row_step;
                 int4* targets[parts]{};
                 if constexpr (local_layout) {
@@ -1592,7 +1596,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                     slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
                     l2_weights + static_cast<uint64_t>(Interleaved ? 0u : gemm_tile.expert) * (hidden * intermediate / 4 * (Compact ? 3 : 4)),
                     l2_scales + gemm_tile.expert * hidden, gemm_tile.column, gemm_tile.valid_rows,
-                    scratch, nullptr, PacketGrid ? scatter_rows + gemm_tile.pool_row : nullptr,
+                    scratch, nullptr, LargeGrid ? scatter_rows + gemm_tile.pool_row : nullptr,
                     activation_clamp, fast_math, gemm_tile.expert, experts_per_rank);
                 if constexpr (pipeline_g2) request(slot ^ 1);
                 __syncthreads();
@@ -1611,7 +1615,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                     constexpr int scatter_base = stream ? decode_pair32::kGroupedActivationBytes / 2 : 0;
                     const auto* input = reinterpret_cast<const int4*>(scratch + scatter_base + row * columns);
                     if (writer_lane < row_lanes) {
-                        const uint32_t src = PacketGrid ? decode_pair32::scatter_slot(writer_lane, row) : writer_lane;
+                        const uint32_t src = LargeGrid ? decode_pair32::scatter_slot(writer_lane, row) : writer_lane;
                         scatter[gemm_tile.column / 8 + writer_lane] = input[src];
                     }
                 };
@@ -1698,7 +1702,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         // mask that both the early-out and the selects below reuse.
         uint32_t valid_mask = route_mask;
         if constexpr (!Direct || Compact) {
-            const int64_t* topk_idx = PacketGrid ? combine.ids + token * topk :
+            const int64_t* topk_idx = LargeGrid ? combine.ids + token * topk :
                 slices.input_topk_idx_buffer.get_data_buffer<int64_t>(token);
             #pragma unroll
             for (uint32_t k = 0; k < topk; ++k)
@@ -1713,10 +1717,10 @@ void mega_moe_fp8_kernel_decode_tail32(
             // slot count fixed lets all topk loads issue back-to-back instead of
             // serializing behind per-slot branches. ctz is a single scalar op,
             // replacing the serial first-valid search.
-            const float* weights = PacketGrid ? combine.weights + token * topk :
+            const float* weights = LargeGrid ? combine.weights + token * topk :
                 slices.input_topk_weights_buffer.get_data_buffer<float>(token);
             auto combine_row = [&](uint32_t k) {
-                if constexpr (PacketGrid) {
+                if constexpr (LargeGrid) {
                     const uint64_t index = static_cast<uint64_t>(k) * num_max_tokens_per_rank + token;
                     return reinterpret_cast<const int4*>(combine.rows + index * hidden);
                 }
@@ -1794,9 +1798,13 @@ inline auto grouped_decode_grid(bool direct, int capacity)
 
 template <uint32_t TopK, uint32_t Experts, uint32_t CUs, uint32_t BM,
           DecodeG1Schedule Schedule, bool Packed, bool Fused>
-inline auto select_grouped_decode(bool direct, int capacity, bool striped, bool packet_grid) {
+inline auto select_grouped_decode(bool direct, int capacity, bool striped, bool large_grid) {
     if constexpr (decode_pair32::packet_grid_eligible(TopK, CUs, BM, Packed && Fused)) {
-        if (packet_grid)
+        if (large_grid && capacity == 4096)
+            return &mega_moe_fp8_kernel_decode_tail32<
+                TopK, 5120, 2304, Experts, 8, decode_pair32::kDispatchBlocks, decode_pair32::kPacketRows,
+                Schedule, Packed, Fused, false, false, true, 4096, false, CUs, false, true, true>;
+        if (large_grid)
             return &mega_moe_fp8_kernel_decode_tail32<
                 TopK, 5120, 2304, Experts, 8, decode_pair32::kDispatchBlocks, decode_pair32::kPacketRows,
                 Schedule, Packed, Fused, false, false, true, 0, false, CUs, false, true, true>;

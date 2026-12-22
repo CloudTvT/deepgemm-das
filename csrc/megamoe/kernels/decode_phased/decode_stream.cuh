@@ -79,6 +79,20 @@ __device__ __forceinline__ uint64_t* grouped_tables() {
 
 using TablePair = uint64_t __attribute__((ext_vector_type(2)));
 
+__device__ __forceinline__ TablePair* grouped_table_pairs() {
+    __shared__ __align__(16) TablePair entries[256];
+    return entries;
+}
+
+__device__ __forceinline__ void init_grouped_table_pairs() {
+    if (threadIdx.x < 256) {
+        using Layout = GroupedFP8<4608, true>;
+        const uint32_t id = threadIdx.x;
+        grouped_table_pairs()[Layout::permute_pairs(id)] =
+            TablePair{Layout::table(id & 15), Layout::table(id >> 4)};
+    }
+}
+
 // While the first global loads are in flight, use all 256 threads to
 // fill the unused tail of the K buffers. The first tile barrier publishes
 // the pairs. A previous tall tile may have overwritten this space.
@@ -92,11 +106,12 @@ __device__ __forceinline__ void stage_table_pairs(uint32_t lds) {
     wait_activation();
 }
 
+template <int Offset = 8192>
 __device__ __forceinline__ TablePair read_table_pair(uint32_t lds, uint32_t index) {
     uint32_t addr;
     asm("v_lshl_add_u32 %0, %1, 4, %2" : "=v"(addr) : "v"(index & 255), "v"(lds));
     TablePair pair;
-    asm volatile("ds_read_b128 %0, %1 offset:8192" : "=v"(pair) : "v"(addr) : "memory");
+    asm volatile("ds_read_b128 %0, %1 offset:%c2" : "=v"(pair) : "v"(addr), "n"(Offset) : "memory");
     return pair;
 }
 
@@ -109,7 +124,10 @@ __device__ __forceinline__ void stream_grouped_fp8(
     uint32_t lds, int valid_rows, int expert, int experts, int panel, int wave, int lane) {
     using Layout = GroupedFP8<N, Striped>;
     constexpr bool packet_grid = AccRows == kPacketRows / 16 && Waves == 4;
-    constexpr bool paired_tables = packet_grid && Rows <= 32;
+    // The eight-wave BM16 grid has room for a persistent table in static LDS.
+    // The BM64 grid still reuses spare activation staging space for short tiles.
+    constexpr bool persistent_pairs = SeparateScatter && Striped && Rows == 16 && Waves == 8;
+    constexpr bool paired_tables = persistent_pairs || (packet_grid && Rows <= 32);
     static_assert(!packet_grid || (Striped && N == 5120 && K == 2304));
     if constexpr (packet_grid) asm volatile("" : "+v"(lane));
     constexpr int batch = Rows == 16 && !packet_grid ? 2 : 1;
@@ -164,7 +182,9 @@ __device__ __forceinline__ void stream_grouped_fp8(
 
     // Alignment leaves bits 3..6 clear for the table index.
     uint64_t* tables;
-    if constexpr (packet_grid) {
+    if constexpr (persistent_pairs) {
+        tables = nullptr;
+    } else if constexpr (packet_grid) {
         tables = grouped_tables();
     } else {
         __shared__ __align__(128) uint64_t local_tables[16];
@@ -183,7 +203,7 @@ __device__ __forceinline__ void stream_grouped_fp8(
         second_page = selectors(1);
     }
     issue(0, 0);
-    if constexpr (paired_tables) stage_table_pairs(lds);
+    if constexpr (paired_tables && !persistent_pairs) stage_table_pairs(lds);
     auto compute = [&](auto slot_tag, int step, auto last_tag) {
         constexpr int buffer = decltype(slot_tag)::value;
         constexpr bool last = decltype(last_tag)::value;
@@ -246,8 +266,15 @@ __device__ __forceinline__ void stream_grouped_fp8(
         uint64_t table[2 * planes];
         if constexpr (paired_tables) {
             #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const auto pair = read_table_pair(lds, packed_ids >> (16 * buffer + 8 * p));
+            for (int p = 0; p < planes; ++p) {
+                const auto pair = [&] {
+                    if constexpr (persistent_pairs) {
+                        const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(grouped_table_pairs()));
+                        return read_table_pair<0>(base, packed_ids >> (8 * p));
+                    } else {
+                        return read_table_pair(lds, packed_ids >> (16 * buffer + 8 * p));
+                    }
+                }();
                 table[2 * p] = pair[0];
                 table[2 * p + 1] = pair[1];
             }
