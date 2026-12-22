@@ -93,15 +93,17 @@ struct InterleavedLayout {
 
 // Lossless variable storage. A packet holds 64 lanes x four fragments
 // of 16 FP8 bytes. A fragment needs eight signed index bytes and one
-// 4-bit table selector. Both GEMMs read the same representation.
-template <int N>
+// 4-bit table selector. The striped layout shares a selector between
+// adjacent K16 fragments of the same column, only when both match it.
+template <int N, bool Striped = false>
 struct GroupedFP8 {
     static_assert(N == 4608 || N == 5120);
     static constexpr int panels = N / 32;
     static constexpr int stages = (N == 4608 ? 5120 : 2304) / 128;
-    static constexpr int slab = 512;
+    static constexpr int slab = Striped ? 256 : 512;
     static constexpr int codes_per_stage = 2 * 64;  // 16-byte vectors
     static constexpr int bytes_per_stage = 2048 + 128;
+    static constexpr int selector_lanes = Striped ? 32 : 64;
     // Each descriptor window has its own selectors after its indices.
     static constexpr int window = InterleavedLayout<N, false>::window;
     static constexpr int bytes_per_expert = panels * stages * bytes_per_stage;
@@ -122,11 +124,18 @@ struct GroupedFP8 {
         return left < slab ? left : slab;
     }
 
-    // Four planes cover two K128 stages. Interleave 128-byte lines
-    // from eight waves and rotate the planes by lane group. Every
-    // possible tail is a multiple of eight panels. No dummy experts.
+    // Four planes cover two K128 stages. Every possible tail is a
+    // multiple of eight panels, including the partial final slab.
     __host__ __device__ static constexpr int stripe(int col, int lane, int plane, int count) {
         const int row = col % slab;
+        if constexpr (Striped) {
+            // Contiguous half-waves, with adjacent panels 512 bytes apart.
+            // The plane index is uniform, so G1 can use a scalar K stride
+            // and one vector address for both of its panels.
+            return plane * count * 64 + (row & -8) * 64 + (lane / 32) * 256 +
+                   (row % 8) * 32 + lane % 32;
+        }
+        // Original format interleaves 128-byte lines and rotates planes.
         const int f = (plane + lane / 16) % 4;
         const int line = (row % 8) * 8 + (lane / 8) * 64 + lane % 8;
         if (count != slab)
@@ -140,21 +149,94 @@ struct GroupedFP8 {
         return (col & -slab) * stages * codes_per_stage + stripe(col, lane, plane, count);
     }
 
-    // Table selectors follow the codes. Full groups pack eight stages
-    // per lane into one vector. G2 ends in two stages (one dword).
+    // Selectors follow the codes. Lanes 16 apart have the same column
+    // and consecutive K16 fragments. Keep the original descriptor extent
+    // for either layout. G2 ends in two stages (one dword).
+    __host__ __device__ static constexpr int selector_slot(int col, int lane) {
+        if constexpr (Striped) return col * selector_lanes + (lane % 16) * 2 + lane / 32;
+        return col * selector_lanes + lane;
+    }
+
+    // Scatter common selector pairs across LDS banks. Each byte is an
+    // independent pair. Applying the same XOR recovers individual ids.
+    __host__ __device__ static constexpr uint32_t permute_pairs(uint32_t ids) {
+        if constexpr (!Striped) return ids;
+        return ids ^ ((ids >> 3) & 0x04040404u) ^ ((ids >> 4) & 0x01010101u);
+    }
+
     __host__ __device__ static constexpr int selector_base(int experts) {
         return experts * panels * stages * codes_per_stage * 16;
     }
 
     __host__ __device__ static constexpr int selector_page(int experts) {
-        return experts * panels * 64 * 16;
+        return experts * panels * selector_lanes * 16;
+    }
+
+    // G1 on the four-wave grid reads a second ordering of exactly the
+    // same K32 selectors. The two copies together occupy the original
+    // K16 selector region, so the compact carrier size is unchanged.
+    __host__ __device__ static constexpr int panel_ids_page(int experts, int page) {
+        static_assert(Striped && N == 4608 && stages % 8 == 0);
+        constexpr int pages = stages / 8;
+        static_assert(pages * 2 * panels * selector_lanes * 16 ==
+                      bytes_per_expert - panels * stages * 2048);
+        return selector_base(experts) + pages * selector_page(experts) + page * (selector_page(experts) / 4);
     }
 };
 
 constexpr int kGroupedActivationBytes = 4 * 16 * 128;
 constexpr int kGroupedScratchBytes = kGroupedActivationBytes + 16 * 256 * 2;
-constexpr RawGrid grouped_grid(uint32_t cus) {
-    return {2 * cus, 8};
+
+// The four-wave grid uses a single expert group for up to 64 rows.
+// K128 for up to 48 rows and K64 for taller tiles both fit in 12 KiB.
+// The first 48 output rows reuse this storage for coalesced peer writes.
+constexpr uint32_t kPacketCTAsPerCU = 5;
+constexpr uint32_t kPacketRows = 64;
+constexpr uint32_t kPacketScatterRows = 48;
+constexpr uint32_t kPacketScratchBytes = 2 * kPacketScatterRows * 128;
+constexpr uint32_t kDispatchBlocks = 64 * kPacketCTAsPerCU;
+constexpr uint32_t kPacketMaxExpertsPerRank = 64;  // one expert per wave lane
+
+// This predicate is shared by the IPC allocator and *all* decode grids.
+// Slots cannot depend on rank-local row counts, tiles, or weight encoding.
+__host__ __device__ constexpr bool packet_dispatch(int topk, int experts, int ranks, int capacity) {
+    return topk == 6 && ranks == 8 && experts > 0 && experts <= int(kPacketMaxExpertsPerRank) &&
+           capacity >= 128 && capacity <= 256;
+}
+
+struct DispatchPackets {
+    static constexpr int ranks = 8;
+    static constexpr int hidden = 5120;
+    static constexpr int header_words = 8;  // six local expert ids, scale bits, padding
+    static constexpr int slot_stride = 4;
+    static_assert(kDispatchBlocks % ranks == 0);
+
+    __host__ static constexpr uint64_t bytes(int capacity) {
+        return 256 + uint64_t(ranks) * capacity * (hidden + header_words * sizeof(uint32_t)) +
+               kDispatchBlocks * slot_stride * sizeof(int);
+    }
+
+    uint8_t* rows;
+    uint32_t* headers;
+    int* slots;
+
+    __device__ DispatchPackets() = default;
+
+    __device__ DispatchPackets(void* end, uint32_t capacity) {
+        rows = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(end) + 255) & ~uintptr_t(255));
+        headers = reinterpret_cast<uint32_t*>(rows + capacity * ranks * hidden);
+        slots = reinterpret_cast<int*>(headers + capacity * ranks * header_words);
+    }
+};
+
+// Only the automatic large-batch schedule can select the 64-row grid.
+// An explicit BM override keeps the original grid at the requested height.
+constexpr bool packet_grid_eligible(int topk, int cus, int bm, bool packed) {
+    return packed && bm == 48 && cus == 64 && topk == 6;
+}
+
+constexpr RawGrid grouped_grid(uint32_t cus, bool packet_grid = false) {
+    return packet_grid ? RawGrid{kPacketCTAsPerCU * cus, 4} : RawGrid{2 * cus, 8};
 }
 
 } // namespace deep_gemm::mega::hcu::decode_pair32

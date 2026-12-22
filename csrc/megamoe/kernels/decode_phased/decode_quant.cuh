@@ -187,7 +187,7 @@ __device__ __forceinline__ void quantize_l1_rows_fast_fp8(
 // QuantMode: 0 -> qmax/amax, 1 -> rcpf(scale), 2 -> 1/scale, 3 -> amax/qmax
 template <uint32_t Width, uint32_t Waves = 16, uint32_t QuantMode = 0,
           uint32_t ScaleStride = 1, uint32_t Lanes = kWarpSize, bool IsInt8 = false,
-          bool InterleavedPairs = false, bool FastHTFp8 = false>
+          bool InterleavedPairs = false, bool FastHTFp8 = false, bool Swizzle = false>
 __device__ __forceinline__ void quantize_decode_l1_rows(
     const uint16_t* activation, uint8_t* output, float* scales, uint32_t valid_rows,
     uint32_t first_row = UINT32_MAX) {
@@ -202,10 +202,12 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
     constexpr float qmax = IsInt8 ? 127.0f : 448.0f;
     static_assert(Width % (Lanes * columns_per_lane) == 0);
     static_assert(!InterleavedPairs || (!IsInt8 && Lanes % 4 == 0));
-    const uint32_t lane = threadIdx.x % Lanes;
+    uint32_t tid = threadIdx.x;
+    if constexpr (Swizzle) asm volatile("" : "+v"(tid));
+    const uint32_t lane = tid % Lanes;
     const uint32_t restored_lane =
         (lane & ~3u) | ((lane & 1u) << 1) | ((lane & 2u) >> 1);
-    const uint32_t initial_row = first_row == UINT32_MAX ? threadIdx.x / Lanes : first_row;
+    const uint32_t initial_row = first_row == UINT32_MAX ? tid / Lanes : first_row;
     for (uint32_t row = initial_row; row < valid_rows; row += Waves) {
         auto* values = reinterpret_cast<const Packed*>(activation + row * Width);
         auto* quantized = reinterpret_cast<uint2*>(output + row * Width);
@@ -222,9 +224,23 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
                 magnitude = max(magnitude, (loaded[i][j] >> 16) & 0x7fffu);
             }
         }
-        #pragma unroll
-        for (uint32_t mask = Lanes / 2; mask; mask /= 2)
-            magnitude = max(magnitude, __shfl_xor(magnitude, mask));
+        if constexpr (Swizzle) {
+            // Each aligned half-wave owns an independent row.
+            static_assert(Lanes == 32);
+            auto reduce = [&](auto step) {
+                constexpr int pattern = 0x1f | (decltype(step)::value << 10);
+                magnitude = max(magnitude, uint32_t(__builtin_amdgcn_ds_swizzle(magnitude, pattern)));
+            };
+            reduce(std::integral_constant<int, 16>{});
+            reduce(std::integral_constant<int, 8>{});
+            reduce(std::integral_constant<int, 4>{});
+            reduce(std::integral_constant<int, 2>{});
+            reduce(std::integral_constant<int, 1>{});
+        } else {
+            #pragma unroll
+            for (uint32_t mask = Lanes / 2; mask; mask /= 2)
+                magnitude = max(magnitude, __shfl_xor(magnitude, mask));
+        }
         const float amax = fmaxf(__uint_as_float(magnitude << 16), 1.0e-10f);
         const float scale = QuantMode == 3 ? amax / qmax : amax * (1.0f / qmax);
         float inv_scale;

@@ -21,7 +21,7 @@ import torch.multiprocessing as mp
 
 
 def _grouped_weights(w):
-    # K16 groups cover both grids, all their six-bit-compatible scales,
+    # Cover both grids, all their six-bit-compatible scales,
     # positive and negative zero, and ambiguous (all zero) fragments.
     tables = []
     for grid in ((97, 105, 110, 113, 118, 121, 126), (102, 110, 114, 118, 122, 126, 130)):
@@ -31,11 +31,12 @@ def _grouped_weights(w):
             tables.append((row + [0] * 8)[:8])
     tables.append([0] * 8)
     lut = torch.tensor(tables, device=w.device, dtype=torch.uint8)
+    width = 32
     for expert in w:
         n, k = expert.shape
-        groups = torch.randint(len(tables), (n, k // 16, 1), device=w.device)
-        codes = torch.randint(16, (n, k // 16, 16), device=w.device, dtype=torch.uint8)
-        expert.view(n, -1, 16).copy_(lut[groups, (codes & 7).long()] | ((codes & 8) << 4))
+        groups = torch.randint(len(tables), (n, k // width, 1), device=w.device)
+        codes = torch.randint(16, (n, k // width, width), device=w.device, dtype=torch.uint8)
+        expert.view(n, -1, width).copy_(lut[groups, (codes & 7).long()] | ((codes & 8) << 4))
 
 
 def _packed_weights(experts, rank, compact, grouped):
@@ -63,8 +64,9 @@ def _packed_weights(experts, rank, compact, grouped):
     plain = tuple(pack_fp8_weight_pair32(w.clone()) for w in tensors)
     carrier = transform_weights_for_mega_moe(*tensors)
     payload = tuple(_decode_payload(w) for w in carrier)
-    tag = (8, 1) if grouped else (4, 2)
-    assert all(w.shape[-4:] == (*tag, 16, 12 if compact else 16) for w in payload)
+    striped = grouped
+    tag = (8, 2, 8) if striped else (8, 1, 16) if grouped else (4, 2, 16)
+    assert all(w.shape[-4:] == (*tag, 12 if compact else 16) for w in payload)
     # The model loader retains an alias of the storage via Parameter.data.
     aliases = []
     for w, src, expected, original in zip(carrier, tensors, payload, plain):
@@ -83,7 +85,7 @@ def _packed_weights(experts, rank, compact, grouped):
         aliases.append(alias)
 
     direct = compact_fp8_decode_weights(*plain)
-    assert all(w.shape[-4:] == (*tag, 16, 12) for w in direct)
+    assert all(w.shape[-4:] == (*tag, 12) for w in direct)
     recoded = compact_fp8_decode_weights(*aliases)
     for a, b in zip(direct, recoded):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
@@ -120,6 +122,32 @@ def _packed_weights(experts, rank, compact, grouped):
     # Mix ordinary, full-byte and compact buffers within a process group.
     mixed = (plain, aliases, direct)[rank % 3]
     layouts = [plain, aliases, direct, mixed]
+    if striped:
+        legacy = tuple(_C._pack_grouped_decode(w, legacy=True) for w in tensors)
+        assert all(w.shape[3:] == (8, 1, 16, 16) for w in legacy)
+        legacy_compact = compact_fp8_decode_weights(*legacy)
+        try:
+            compact_fp8_decode_weights(legacy_compact[0], direct[1])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mixed grouped layout versions were accepted")
+        # All grids must interoperate, even when only one peer can push.
+        layouts.extend((plain, legacy, plain, aliases if rank == 0 else legacy_compact))
+
+        # Both K16 fragments can be encoded, but no table contains both
+        # 126 and 65. Either weight must force both back to K16 selectors.
+        bad = rank % 2
+        pair = tensors[bad].view(torch.uint8)[-1, -1, -32:]
+        saved = pair.clone()
+        pair[:16] = 126
+        pair[16:] = 65
+        reference = list(plain)
+        reference[bad] = pack_fp8_weight_pair32(tensors[bad].clone())
+        fallback = transform_weights_for_mega_moe(*tensors)
+        assert all(_decode_payload(w).shape[3:6] == (8, 1, 16) for w in fallback)
+        layouts.extend((reference, fallback))
+        pair.copy_(saved)
     if compact:
         # Let the real load-time encoder reject a single byte in L1 or L2
         # on odd ranks. Both matrices must then retain all eight bits there.
@@ -142,12 +170,13 @@ def _packed_weights(experts, rank, compact, grouped):
         # A valid local table may contain bytes outside the legacy palette.
         # The public six-bit API must reject the pair without modifying it.
         bad = rank % 2
-        tensors[bad].view(torch.uint8)[-1, -1, -16:] = 57
+        tensors[bad].view(torch.uint8)[-1, -1, -32:] = 57
         reference = list(plain)
         reference[bad] = pack_fp8_weight_pair32(tensors[bad].clone())
         raw = transform_weights_for_mega_moe(*tensors)
-        assert _decode_payload(raw[bad]).shape[3:] == (1, 8, 16, 16)
-        assert _decode_payload(raw[1 - bad]).shape[3:] == (8, 1, 16, 16)
+        outside = (1, 16, 8, 16) if striped else (1, 8, 16, 16)
+        assert _decode_payload(raw[bad]).shape[3:] == outside
+        assert _decode_payload(raw[1 - bad]).shape[3:] == (*tag, 16)
         assert all(a is b for a, b in zip(compact_fp8_decode_weights(*raw), raw))
         layouts.extend((reference, raw))
     return [tuple(zip(weights, scales)) for weights in layouts]
@@ -174,6 +203,24 @@ def _routes(rank, counts, topk, experts):
     ids = (dest * experts + (experts - topk) + slot % topk).view(-1, topk)
     weights = torch.randn(ids.shape, device=device).softmax(dim=-1)
     return ids, weights
+
+
+def _boundary_routes(rank, counts, topk, experts, ids):
+    # Give each rank exactly the same per-expert row counts. Cycling the
+    # destination rank on every slot keeps all live ids in a token distinct.
+    # Keep each fixed reservation and its overflow in separate replays.
+    world = len(counts)
+    start = sum(counts[:rank]) * topk
+    for rows in ((15, 16, 17, 31, 32, 33), (47, 48, 49, 63, 64),
+                 (65, 95, 96), (97, 1, 16, 32, 48), (127, 128, 129)):
+        if sum(counts) * topk < sum(rows) * world:
+            continue
+        slots = [dest * experts + expert for expert, n in enumerate(rows)
+                 for _ in range(n) for dest in range(world)]
+        local = slots[start:start + ids.numel()]
+        case = torch.full_like(ids, -1)
+        case.view(-1)[:len(local)] = ids.new_tensor(local)
+        yield rows, case
 
 
 def _worker(rank, topk, counts, capacity, experts, grouped):
@@ -206,19 +253,13 @@ def _worker(rank, topk, counts, capacity, experts, grouped):
     with torch.cuda.graph(graph, stream=stream):
         run()
 
-    initial = ids.clone()
-    for step in range(12):
-        ids.copy_(initial)
-        if step % 3 == 1:
-            ids[:, 1:] = -1  # Keep the nonzero scores and stale combine data.
-        elif step % 3 == 2:
-            ids.fill_(-1)
+    def check_replay(step, empty=False):
         for y in outputs:
             y.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
         assert torch.isfinite(outputs[0]).all()
-        if step % 3 == 2:
+        if empty:
             assert not outputs[0].count_nonzero()
         for label, out in zip(("alias", "compact", "mixed"), outputs[1:4]):
             assert torch.equal(out.view(torch.uint8), outputs[0].view(torch.uint8)), (rank, label, step)
@@ -226,6 +267,21 @@ def _worker(rank, topk, counts, capacity, experts, grouped):
             assert torch.isfinite(outputs[i]).all()
             assert torch.equal(outputs[i].view(torch.uint8), outputs[i + 1].view(torch.uint8)), (
                 rank, "rank-local fallback", i, step)
+
+    initial = ids.clone()
+    for step in range(12):
+        ids.copy_(initial)
+        if step % 3 == 1:
+            ids[:, 1:] = -1  # Keep the nonzero scores and stale combine data.
+        elif step % 3 == 2:
+            ids.fill_(-1)
+        check_replay(step, empty=step % 3 == 2)
+    if grouped and len(counts) == 8 and topk == 6 and max(counts) >= 128:
+        for rows, case in _boundary_routes(rank, counts, topk, experts, ids):
+            ids.copy_(case)
+            check_replay(rows)
+            if rank == 0:
+                print(f"[interleaved] rows per expert on each rank={rows} PASS", flush=True)
     dist.barrier()
     buf.destroy()
     dist.destroy_process_group()

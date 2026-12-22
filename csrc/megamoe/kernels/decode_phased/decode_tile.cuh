@@ -341,6 +341,12 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 
 #include "decode_stream.cuh"
 
+// Shuffle 16-byte vectors within each 128-byte row segment. The same
+// involution maps both the MMAC output and the packed peer writer to LDS.
+__device__ __forceinline__ int scatter_slot(int vector, int row) {
+    return vector ^ (row & 7);
+}
+
 // One workgroup tile of the decode phased kernel.  G1 writes BF16 activation
 // columns to the full-row quantization handoff; G2 writes BF16 to the scratch
 // tile that the packed scatter drains.
@@ -352,16 +358,18 @@ template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Wa
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
           int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false,
           bool Interleaved = false, bool PrivateA = false, int StaticExperts = 0,
-          bool Grouped = false, bool Stream = false>
+          bool Grouped = false, bool Stream = false, bool Striped = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
-    hip_bfloat16* const* peer_rows, float clamp, bool fast_math, int expert = 0, int experts = 1) {
+    const uintptr_t* peer_rows, float clamp, bool fast_math, int expert = 0, int experts = 1) {
     static_assert(Columns == 128 || Columns == 256 || Columns == 512 || Columns == 1024);
     static_assert(Waves == 4 || Waves == 8 || Waves == 16);
-    static_assert(Rows == 16 || Rows == 32 || Rows == 48);
-    static_assert(Rows == 16 || !WaveLocalA, "32/48-row tile only supports staged LDS A");
-    static_assert(Rows == 16 || !SplitK, "32/48-row tile does not support SplitK");
+    constexpr bool packet_grid = Grouped && Rows == kPacketRows && Waves == 4;
+    static_assert(Rows == 16 || Rows == 32 || Rows == 48 || packet_grid);
+    static_assert(!packet_grid || (!GateUp && N == 5120 && K == 2304 && Columns == 128));
+    static_assert(Rows == 16 || !WaveLocalA, "Multi-fragment tile only supports staged LDS A");
+    static_assert(Rows == 16 || !SplitK, "Multi-fragment tile does not support SplitK");
     static_assert(K % (2 * kStepK) == 0);
     static_assert(!SplitK || (GateUp && !WaveLocalA && Columns <= 512 && Waves == 8 &&
                               K % (4 * kStepK) == 0));
@@ -391,6 +399,7 @@ __device__ __forceinline__ void tile(
     constexpr bool paired = Interleaved && Rows == 16 && GateUp && Waves == 8 && !Grouped;
     constexpr bool same_wave = Grouped && GateUp;
     static_assert(!Grouped || Interleaved);
+    static_assert(!Striped || Grouped);
     static_assert(!Stream || (Grouped && Rows == 16 && !PrivateA));
     static_assert(!same_wave || (bands == 1 && Columns == band_columns));
     const int raw_warp_col = 32 * (paired
@@ -405,11 +414,15 @@ __device__ __forceinline__ void tile(
 
     // Fetch scales while the K loop streams the weight panels. Never
     // read activation scales for padding rows.
-    constexpr bool prefetch_scales = Interleaved && !Compact && Rows == 16 && bands == 1;
-    float activation_scale = 0;
+    constexpr bool prefetch_scales = Interleaved && !Compact && (Rows == 16 || packet_grid) && bands == 1;
+    float activation_scale[row_halves]{};
     F32x4 channel_scale[bands * 2];
-    if constexpr (prefetch_scales) {
-        if (row < valid_rows) activation_scale = a_scale[row * ScaleStride];
+    auto load_activation_scales = [&]() {
+        #pragma unroll
+        for (int rh = 0; rh < row_halves; ++rh)
+            if (row + rh * 16 < valid_rows) activation_scale[rh] = a_scale[(row + rh * 16) * ScaleStride];
+    };
+    auto load_channel_scales = [&]() {
         // Scale tensors may be contiguous slices with only float alignment.
         if constexpr (same_wave) {
             const float* col = b_scale + weight_column(0) / 2 + panel * 4;
@@ -422,7 +435,9 @@ __device__ __forceinline__ void tile(
                 __builtin_memcpy(channel_scale + 2 * i, col, 2 * sizeof(F32x4));
             }
         }
-    }
+    };
+    if constexpr (prefetch_scales && !packet_grid) load_activation_scales();
+    if constexpr (prefetch_scales) load_channel_scales();
 
     constexpr bool single_prefetch = Interleaved;
     auto* shared = reinterpret_cast<int8_t*>(scratch) + (PrivateA ? wave : partition) * 2 * activation_bytes;
@@ -456,9 +471,25 @@ __device__ __forceinline__ void tile(
     std::conditional_t<Compact, CompactWeightPacket, WeightPacket> weights[2][bands];
     if constexpr (Grouped) {
         static_assert(!Compact && !IsInt8 && bands == 1 && !SplitK && !PrivateA);
-        stream_grouped_fp8<N, K, Rows, Waves, Stream, (Rows == 48 && StaticExperts == 0)>(
-            acc[0], matrix_b, lhs, rhs, lds, valid_rows, expert, visible_experts,
-            weight_column(0) / 32, local_wave, lane);
+        if constexpr (packet_grid) {
+            // Limit each wave to the live 16-row fragments of this expert.
+            valid_rows = __builtin_amdgcn_readfirstlane(valid_rows);
+            auto accumulate = [&](auto height) {
+                constexpr int active = decltype(height)::value;
+                stream_grouped_fp8<N, K, active, Waves, Stream, active == 48, Striped>(
+                    acc[0], matrix_b, lhs, rhs, lds, valid_rows, expert, visible_experts,
+                    weight_column(0) / 32, local_wave, lane);
+            };
+            if (valid_rows <= 16) accumulate(std::integral_constant<int, 16>{});
+            else if (valid_rows <= 32) accumulate(std::integral_constant<int, 32>{});
+            else if (valid_rows <= 48) accumulate(std::integral_constant<int, 48>{});
+            else stream_g2_k64(acc[0], matrix_b, lhs, rhs, lds, expert, visible_experts,
+                               weight_column(0) / 32, local_wave, lane);
+        } else {
+            stream_grouped_fp8<N, K, Rows, Waves, Stream, (Rows == 48 && StaticExperts == 0), Striped>(
+                acc[0], matrix_b, lhs, rhs, lds, valid_rows, expert, visible_experts,
+                weight_column(0) / 32, local_wave, lane);
+        }
     } else if constexpr (Interleaved && Rows == 16 && !PrivateA) {
         // Keep the next packet in flight across the CTA barrier. A third
         // slot lets the loader issue k+2 before using the current fragments.
@@ -644,6 +675,12 @@ __device__ __forceinline__ void tile(
             }
         }
     }
+    if constexpr (packet_grid) {
+        // Avoid keeping three rows of scales live throughout both K loops.
+        __builtin_amdgcn_sched_barrier(0);
+        load_activation_scales();
+        __builtin_amdgcn_sched_barrier(0);
+    }
     auto epilogue = [&](int band, int rh) {
         Bf16x8 result{};
         if constexpr (prefetch_scales) {
@@ -653,7 +690,7 @@ __device__ __forceinline__ void tile(
                 // rounding order, including when built with fast-math.
                 float scaled;
                 asm("v_mul_f32 %0, %1, %2" : "=v"(scaled)
-                    : "v"(activation_scale), "v"(acc[band][rh][c % 2][c / 2]));
+                    : "v"(activation_scale[rh]), "v"(acc[band][rh][c % 2][c / 2]));
                 result[c] = bf16_bits(scaled * channel_scale[2 * band + c / 4][c % 4]);
             }
             return result;
@@ -686,7 +723,7 @@ __device__ __forceinline__ void tile(
         for (int rh = 0; rh < row_halves; ++rh) {
             if (!valid_row(rh)) continue;
             const int r = row + rh * 16;
-            const float scale = prefetch_scales ? activation_scale : a_scale[r * ScaleStride];
+            const float scale = prefetch_scales ? activation_scale[rh] : a_scale[r * ScaleStride];
             Bf16x4 values;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -749,12 +786,16 @@ __device__ __forceinline__ void tile(
         for (int rh = 0; rh < row_halves; ++rh) {
             if (!valid_row(rh)) continue;
             const int output_row = row + rh * 16;
-            auto* target = PeerStore ? reinterpret_cast<uint16_t*>(peer_rows[output_row]) + column_base
-                                     : out + output_row * Columns;
+            // The first 48 rows fit in the staging area. A fourth row
+            // fragment goes straight to its precomputed output address.
+            const bool direct = PeerStore || (packet_grid && output_row >= kPacketScatterRows);
+            auto* target = direct ? reinterpret_cast<uint16_t*>(peer_rows[output_row]) + column_base
+                                  : out + output_row * Columns;
             #pragma unroll
             for (int band = 0; band < bands; ++band) {
-                *reinterpret_cast<Bf16x8*>(target + band * band_columns + raw_warp_col + panel * 8)
-                    = epilogue(band, rh);
+                const int col = band * band_columns + raw_warp_col + panel * 8;
+                const int dst = packet_grid && !direct ? scatter_slot(col / 8, output_row) * 8 : col;
+                *reinterpret_cast<Bf16x8*>(target + dst) = epilogue(band, rh);
             }
         }
     }

@@ -1054,7 +1054,10 @@ def transform_weights_for_mega_moe(
     Do not swap individual experts after packing. By default the encoder
     checks both matrices for exact local FP8 tables. Matching layers use
     [E, K/64, N/32, 8, 1, 16, 16] or [E, K/64, N/32, 1, 8, 16, 16]
-    (outside the six-bit palette). The forward pass reads only the first
+    (outside the six-bit palette) when adjacent K16 fragments need separate
+    tables. Otherwise the encoder uses striped K32 indices tagged
+    [8, 2, 8, 16] or [1, 16, 8, 16]. Both matrices use the same
+    layout. The forward pass reads only the first
     17/32 of this storage and reconstructs the original bytes before MMAC.
     Set ``MEGAMOE_W8A8_DECODE_GROUPED=0`` to skip this check and use the
     regular interleaved format [E, K/64, N/32, 4, 2, 16, 16], also used
@@ -1259,11 +1262,20 @@ def _try_grouped_decode(l1: torch.Tensor, l2: torch.Tensor):
             return None
     elif not (_can_interleave_decode(l1, l2) and l1.size(3) == 2):
         return None
-    first = pack(l1)
-    if first is None:
-        return None
-    second = pack(l2)
-    return None if second is None else (first, second)
+
+    def encode_pair(**options):
+        first = pack(l1, **options)
+        if first is None:
+            return None
+        second = pack(l2, **options)
+        return None if second is None else (first, second)
+
+    pair = encode_pair()
+    if pair is None:
+        # Adjacent K16 fragments can be valid separately but require
+        # different tables. Both projections must use the same layout.
+        pair = encode_pair(legacy=True)
+    return pair
 
 
 def _can_interleave_decode(l1: torch.Tensor, l2: torch.Tensor) -> bool:
@@ -1329,9 +1341,10 @@ def compact_fp8_decode_weights(
                 raise ValueError("Compact decode weights require matching L1 and L2 payloads")
             return l1, l2
 
-    grouped = tuple(w.dim() == 7 and w.shape[3:] in ((8, 1, 16, 16), (1, 8, 16, 16))
+    grouped_shapes = ((8, 1, 16, 16), (1, 8, 16, 16), (8, 2, 8, 16), (1, 16, 8, 16))
+    grouped = tuple(w.dim() == 7 and w.shape[3:] in grouped_shapes
                     for w in (l1, l2))
-    if any(grouped) and not all(grouped):
+    if any(grouped) and (not all(grouped) or l1.size(5) != l2.size(5)):
         raise ValueError("Grouped decode weights require matching L1 and L2 payloads")
     pair = (l1, l2) if all(grouped) else None
     if pair is None and l1.dim() == 7:
