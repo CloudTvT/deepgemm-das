@@ -1222,9 +1222,9 @@ static void fp8_mega_moe_launch(
     const bool small_raw = direct_decode && (!palette_l1 || grouped);
     const bool packet_dispatch = hidden == 5120 && intermediate_hidden == 2304 &&
         decode_pair32::packet_dispatch(num_topk, num_experts_per_rank, num_ranks, num_max_tokens_per_rank);
-    // With a 4096-token buffer, this grid reads peer input directly and
-    // shares the count slots with the smaller phased grids.
-    const bool large_decode_pull = num_max_tokens_per_rank == 4096 && num_tokens <= 256 &&
+    // The 4096-token pull grid strides through each peer's actual length
+    // and shares the count slots with the other phased grids.
+    const bool large_decode_pull = num_max_tokens_per_rank == 4096 && num_tokens <= num_max_tokens_per_rank &&
         decode_pair32::direct_topology(num_topk, num_experts_per_rank, num_ranks);
     const bool large_decode_grid = !decode_bm_env && striped && (packet_dispatch || large_decode_pull) &&
         decode_pair32::packet_grid_eligible(num_topk, num_sms, decode_bm, packed_decode);
